@@ -32,8 +32,8 @@ go build -o dynaget ./cmd/dynaget
 ## 命令行用法（CLI）
 
 ```bash
-# 1. 默认 8 并发高速下载
-dynaget -o app.dmg https://dl.aiflow.best/updates/releases/0.2.19-xy.beta.16/mac-arm64/xy-0.2.19-xy.beta.16-mac-arm64.dmg
+# 1. 最简用法：直接跟 URL，自动提取文件名保存到当前目录
+dynaget https://dl.aiflow.best/updates/releases/0.2.19-xy.beta.16/mac-arm64/xy-0.2.19-xy.beta.16-mac-arm64.dmg
 
 # 2. 16 并发 + 指定优选 IP 列表 + SHA-256 校验
 dynaget -n 16 \

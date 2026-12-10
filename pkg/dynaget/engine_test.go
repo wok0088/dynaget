@@ -912,4 +912,28 @@ func TestCFAutoPreferProbeAndSafeFallback(t *testing.T) {
 	})
 }
 
+func TestNormalizeDefaultOutputPath(t *testing.T) {
+	dir := t.TempDir()
+
+	optsEmpty := Options{URL: "https://dl.aiflow.best/updates/app.dmg?exp=123"}
+	if err := optsEmpty.Normalize(); err != nil {
+		t.Fatalf("Normalize 失败: %v", err)
+	}
+	if optsEmpty.OutputPath != "app.dmg" {
+		t.Fatalf("期望省略 OutputPath 时自动推导为 app.dmg，实际=%q", optsEmpty.OutputPath)
+	}
+
+	optsDir := Options{
+		URL:        "https://dl.aiflow.best/updates/app.dmg",
+		OutputPath: dir,
+	}
+	if err := optsDir.Normalize(); err != nil {
+		t.Fatalf("Normalize 失败: %v", err)
+	}
+	wantInDir := filepath.Join(dir, "app.dmg")
+	if optsDir.OutputPath != wantInDir {
+		t.Fatalf("期望目录路径补全为 %q，实际=%q", wantInDir, optsDir.OutputPath)
+	}
+}
+
 var _ = net.ErrClosed

@@ -139,6 +139,7 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitErr
 	}
 	targetURL := positional[0]
+	outputPath = dynaget.ResolveOutputPath(targetURL, outputPath)
 
 	minSplitBytes, err := parseByteSize(minSplitStr)
 	if err != nil {

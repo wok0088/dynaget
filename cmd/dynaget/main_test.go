@@ -488,4 +488,24 @@ func TestEventPrinterTUIAndPlainModes(t *testing.T) {
 	if strings.Contains(stdout.String(), "\033[") {
 		t.Fatalf("expected zero ANSI escapes with --no-color, got: %q", stdout.String())
 	}
+
+	// 验证仅传 URL（不传 -o）可直接下载到当前目录。
+	workDir := t.TempDir()
+	oldWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldWD) })
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI(context.Background(), []string{"--plain", "--no-color", "--sha256", wantSHA, srv.URL + "/xy-mac-arm64.dmg?v=1"}, &stdout, &stderr); code != exitOK {
+		t.Fatalf("runCLI without -o failed: exit=%d stderr=%s", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "xy-mac-arm64.dmg")); err != nil {
+		t.Fatalf("expected auto-derived file xy-mac-arm64.dmg in current dir: %v", err)
+	}
 }

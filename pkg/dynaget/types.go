@@ -5,6 +5,9 @@ import (
 	"crypto/tls"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -136,14 +139,28 @@ type Options struct {
 	TestTransport     http.RoundTripper
 }
 
+// ResolveOutputPath 根据下载地址与用户指定路径补全最终保存文件路径。
+func ResolveOutputPath(rawURL, outPath string) string {
+	outPath = strings.TrimSpace(outPath)
+	if outPath == "" {
+		return DefaultOutputFilename(rawURL)
+	}
+	if strings.HasSuffix(outPath, "/") || strings.HasSuffix(outPath, string(os.PathSeparator)) {
+		return filepath.Join(outPath, DefaultOutputFilename(rawURL))
+	}
+	if info, err := os.Stat(outPath); err == nil && info.IsDir() {
+		return filepath.Join(outPath, DefaultOutputFilename(rawURL))
+	}
+	return outPath
+}
+
 // Normalize 填充默认配置并校验核心字段合法性。
 func (o *Options) Normalize() error {
+	o.URL = strings.TrimSpace(o.URL)
 	if o.URL == "" {
 		return errors.New("下载地址不能为空")
 	}
-	if o.OutputPath == "" {
-		return errors.New("输出路径不能为空")
-	}
+	o.OutputPath = ResolveOutputPath(o.URL, o.OutputPath)
 	if o.MaxConnections <= 0 {
 		o.MaxConnections = DefaultMaxConnections
 	}
