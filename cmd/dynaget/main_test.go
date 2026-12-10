@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -302,5 +303,189 @@ func TestCLISubprocessSIGINTResume(t *testing.T) {
 	}
 	if !bytes.Equal(gotBytes, payload) {
 		t.Fatalf("resumed file content mismatch")
+	}
+}
+
+func stripANSISequences(s string) string {
+	var b strings.Builder
+	inEsc := false
+	for _, r := range s {
+		if inEsc {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+				inEsc = false
+			}
+			continue
+		}
+		if r == '\033' {
+			inEsc = true
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func TestTUIRenderMatchesPrototype(t *testing.T) {
+	total := int64(144888537)
+	segs := []dynaget.SegmentSnapshot{
+		{ID: 1, Start: 0, Current: 18111067, End: 18111067, SpeedBps: 0, State: dynaget.SegmentDone},
+		{ID: 2, Start: 18111067, Current: 31000000, End: 36222134, SpeedBps: 3400000, State: dynaget.SegmentActive},
+		{ID: 7, Start: 108666402, Current: 110766402, End: 117660160, SpeedBps: 68 << 10, State: dynaget.SegmentActive},
+		{ID: 9, Start: 117660160, Current: 122160160, End: 126777469, SpeedBps: 5100000, State: dynaget.SegmentActive, Stolen: true},
+	}
+
+	for _, tc := range []struct {
+		name      string
+		trueColor bool
+	}{
+		{name: "truecolor", trueColor: true},
+		{name: "ansi256", trueColor: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &tuiState{
+				pal:        palette{enabled: true, trueColor: tc.trueColor},
+				tuiMode:    true,
+				filename:   "xy-mac-arm64.dmg",
+				host:       "dl.aiflow.best",
+				selectedIP: "104.16.132.229",
+				totalBytes: total,
+				maxConns:   8,
+				status:     "DOWNLOADING",
+				hasProgress: true,
+				lastProgress: dynaget.Event{
+					Event:             "progress",
+					DownloadedBytes:   88300000,
+					TotalBytes:        total,
+					Percent:           60.9,
+					SpeedBps:          18600000,
+					ActiveConnections: 3,
+					MaxConnections:    8,
+					ETASec:            3,
+					Segments:          segs,
+				},
+			}
+
+			const boxWidth = 96
+			frame := st.buildDashboardString(boxWidth, 32)
+			plain := stripANSISequences(frame)
+
+			for _, kw := range []string{
+				"xy-mac-arm64.dmg",
+				"DOWNLOADING",
+				"104.16.132.229 (dl.aiflow.best)",
+				"60.9%",
+				"全文件分段写入分布",
+				"零合并单 .part 实时映射",
+				"DONE",
+				"ACTIVE",
+				"SLOW",
+				"STEAL 接管",
+				"#9 (接管)",
+			} {
+				if !strings.Contains(plain, kw) {
+					t.Fatalf("missing keyword %q in dashboard:\n%s", kw, plain)
+				}
+			}
+
+			for idx, line := range strings.Split(frame, "\n") {
+				if line == "" {
+					continue
+				}
+				vw := visibleWidth(line)
+				if vw > boxWidth {
+					t.Fatalf("line %d overflows boxWidth %d (got %d): %q", idx, boxWidth, vw, stripANSISequences(line))
+				}
+				pl := stripANSISequences(line)
+				if strings.HasPrefix(pl, "╭") || strings.HasPrefix(pl, "│") || strings.HasPrefix(pl, "╰") {
+					if vw != boxWidth {
+						t.Fatalf("box border line %d width mismatch: got %d want %d line=%q", idx, vw, boxWidth, pl)
+					}
+				}
+			}
+
+			// 校验高度受限时自动折叠多余行，防止超过终端高度引发滚动错位。
+			var manySegs []dynaget.SegmentSnapshot
+			for i := 0; i < 16; i++ {
+				manySegs = append(manySegs, dynaget.SegmentSnapshot{
+					ID: i + 1, Start: int64(i) * 1000, Current: int64(i)*1000 + 500, End: int64(i+1) * 1000,
+					SpeedBps: 1000000, State: dynaget.SegmentActive,
+				})
+			}
+			st.lastProgress.Segments = manySegs
+			compactFrame := st.buildDashboardString(92, 20)
+			if !strings.Contains(stripANSISequences(compactFrame), "其余") {
+				t.Fatalf("expected overflow summary row on small terminal, got:\n%s", stripANSISequences(compactFrame))
+			}
+			if lines := strings.Count(compactFrame, "\n"); lines > 20 {
+				t.Fatalf("dashboard line count %d exceeds terminal rows 20", lines)
+			}
+		})
+	}
+}
+
+func TestEventPrinterTUIAndPlainModes(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	p := newEventPrinter(&stdout, &stderr, printerConfig{
+		targetURL: "https://dl.aiflow.best/app.dmg",
+		outPath:   "/tmp/app.dmg",
+		maxConns:  8,
+	})
+	// 在内存中显式启用彩色 TUI，验证事件流刷新、光标隐藏与恢复。
+	p.tui.pal = palette{enabled: true, trueColor: true}
+	p.tui.tuiMode = true
+	p.tui.sizeProvider = func(_ io.Writer) (int, int) { return 96, 30 }
+
+	p.Handle(dynaget.Event{Event: "probe", Status: 206, TotalBytes: 10 << 20, AcceptRanges: true, Server: "cloudflare", ETag: "abc123"})
+	p.Handle(dynaget.Event{Event: "prefer_ip", Host: "dl.aiflow.best", SelectedIP: "104.16.132.229", Reason: "low_initial_speed", ProbeSpeedBps: 12 << 20})
+	p.Handle(dynaget.Event{
+		Event:             "progress",
+		DownloadedBytes:   5 << 20,
+		TotalBytes:        10 << 20,
+		Percent:           50.0,
+		SpeedBps:          4 << 20,
+		ActiveConnections: 2,
+		MaxConnections:    8,
+		ETASec:            1,
+		Segments: []dynaget.SegmentSnapshot{
+			{ID: 1, Start: 0, Current: 5 << 20, End: 5 << 20, State: dynaget.SegmentDone},
+			{ID: 2, Start: 5 << 20, Current: 6 << 20, End: 10 << 20, SpeedBps: 4 << 20, State: dynaget.SegmentActive},
+		},
+	})
+	p.Handle(dynaget.Event{Event: "segment_steal", FromWorker: 2, ToWorker: 1, NewStart: 8 << 20, NewEnd: 10 << 20})
+	p.Handle(dynaget.Event{
+		Event:           "completed",
+		Path:            "/tmp/app.dmg",
+		TotalBytes:      10 << 20,
+		DownloadedBytes: 10 << 20,
+		SHA256:          "0123456789abcdef0123456789abcdef",
+		DurationMs:      1200,
+	})
+	p.Close()
+
+	raw := stdout.String()
+	if !strings.Contains(raw, "\033[?25l") || !strings.Contains(raw, "\033[?25h") {
+		t.Fatalf("expected cursor hide/restore ANSI sequences in TUI output")
+	}
+	plain := stripANSISequences(raw)
+	for _, want := range []string{"[PROBE]", "[PREFER]", "[STEAL]", "[DONE]", "COMPLETED", "app.dmg"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("expected %q in TUI output:\n%s", want, plain)
+		}
+	}
+
+	// 验证 --plain --no-color 在真实下载中的简洁输出。
+	payload, wantSHA := buildDeterministicBytes(2 << 20)
+	srv := httptest.NewServer(newRangeHandler(payload, `"plain-etag"`, 0))
+	defer srv.Close()
+
+	stdout.Reset()
+	stderr.Reset()
+	dest := filepath.Join(t.TempDir(), "plain.bin")
+	code := runCLI(context.Background(), []string{"--plain", "--no-color", "-n", "4", "--sha256", wantSHA, "-o", dest, srv.URL + "/plain.bin"}, &stdout, &stderr)
+	if code != exitOK {
+		t.Fatalf("--plain --no-color exit=%d, stderr=%s", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "\033[") {
+		t.Fatalf("expected zero ANSI escapes with --no-color, got: %q", stdout.String())
 	}
 }

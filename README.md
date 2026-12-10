@@ -68,6 +68,8 @@ dynaget --json -n 8 -o app.dmg https://example.com/app.dmg
 | `--no-force-http1` | 不强制直连 HTTP/1.1，允许 HTTP/2 多路复用 | `false` |
 | `--force` | 忽略已有 `.part` / `.part.meta` 并从零重新下载 | `false` |
 | `--json` | 按行输出 NDJSON `dynaget.Event` 事件流 | `false` |
+| `--plain` | 关闭彩色多行终端仪表盘，改用简洁单行输出 | `false` |
+| `--no-color` | 禁用 ANSI 终端颜色（亦自动兼容 `NO_COLOR`） | `false` |
 | `-v`, `--version` | 显示版本 | - |
 
 退出码：`0` 下载成功；`130` 收到 `SIGINT`/`SIGTERM` 主动中断（`.part` 与 `.part.meta` 已完整落盘，可直接同路径重启续传）；`1` 参数或下载异常失败。

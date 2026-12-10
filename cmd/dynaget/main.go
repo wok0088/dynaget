@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,6 +53,8 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		autoPrefer   bool
 		noForceHTTP1 bool
 		jsonOutput   bool
+		plainOutput  bool
+		noColor      bool
 		showVersion  bool
 	)
 
@@ -79,6 +82,8 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&autoPrefer, "auto-prefer", false, "自动识别并探测 Cloudflare 优选 IP")
 	fs.BoolVar(&noForceHTTP1, "no-force-http1", false, "允许协商 HTTP/2 而非强制 HTTP/1.1 多连接")
 	fs.BoolVar(&jsonOutput, "json", false, "以 NDJSON 格式逐行输出结构化事件")
+	fs.BoolVar(&plainOutput, "plain", false, "关闭彩色多行仪表盘，仅输出单行进度日志")
+	fs.BoolVar(&noColor, "no-color", false, "禁用 ANSI 终端颜色")
 	fs.BoolVar(&showVersion, "v", false, "显示版本信息")
 	fs.BoolVar(&showVersion, "version", false, "显示版本信息")
 
@@ -147,7 +152,15 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	forceHTTP1 := !noForceHTTP1
-	printer := newEventPrinter(stdout, stderr, jsonOutput)
+	printer := newEventPrinter(stdout, stderr, printerConfig{
+		jsonMode:  jsonOutput,
+		plainMode: plainOutput,
+		noColor:   noColor,
+		targetURL: targetURL,
+		outPath:   outputPath,
+		maxConns:  maxConns,
+	})
+	defer printer.Close()
 
 	opts := dynaget.Options{
 		URL:            targetURL,
@@ -211,6 +224,8 @@ func printUsage(w io.Writer) {
   --no-force-http1           不强制 HTTP/1.1，允许复用 HTTP/2 连接
   --force                    清理旧断点文件并重新下载
   --json                     启用 NDJSON 事件流输出（每行一个 JSON 对象）
+  --plain                    关闭彩色多行仪表盘，改用简洁单行输出
+  --no-color                 禁用终端颜色
   -v, --version              显示版本
   -h, --help                 显示此帮助
 `, version)
@@ -348,32 +363,46 @@ func parseByteSize(raw string) (int64, error) {
 	return int64(val * multiplier), nil
 }
 
-// eventPrinter 负责把引擎事件渲染为 NDJSON 行流或终端进度条。
+// eventPrinter 负责把引擎事件渲染为 NDJSON 行流、彩色终端仪表盘或简洁单行日志。
 type eventPrinter struct {
 	mu           sync.Mutex
 	stdout       io.Writer
 	stderr       io.Writer
 	jsonMode     bool
 	isTTY        bool
+	outPath      string
 	enc          *json.Encoder
 	hasLiveLine  bool
 	sawTerminal  bool
 	lastProgress time.Time
+	tui          *tuiState
 }
 
-func newEventPrinter(stdout, stderr io.Writer, jsonMode bool) *eventPrinter {
+func newEventPrinter(stdout, stderr io.Writer, cfg printerConfig) *eventPrinter {
+	isTTY := isTerminalWriter(stdout)
 	p := &eventPrinter{
 		stdout:   stdout,
 		stderr:   stderr,
-		jsonMode: jsonMode,
-		isTTY:    isTerminalWriter(stdout),
+		jsonMode: cfg.jsonMode,
+		isTTY:    isTTY,
+		outPath:  cfg.outPath,
+		tui:      newTUIState(stdout, cfg, isTTY),
 	}
-	if jsonMode {
+	if cfg.jsonMode {
 		enc := json.NewEncoder(stdout)
 		enc.SetEscapeHTML(false)
 		p.enc = enc
 	}
 	return p
+}
+
+// Close 在命令退出前确保终端光标恢复显示。
+func (p *eventPrinter) Close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.tui != nil {
+		p.tui.restoreCursorLocked(p.stdout)
+	}
 }
 
 func isTerminalWriter(w io.Writer) bool {
@@ -418,8 +447,11 @@ func (p *eventPrinter) EmitError(rawURL string, err error) {
 		})
 		return
 	}
-	p.clearLiveLineLocked()
-	fmt.Fprintf(p.stderr, "[FAILED] %v\n", err)
+	p.clearLiveLocked()
+	if p.tui != nil {
+		p.tui.restoreCursorLocked(p.stdout)
+	}
+	fmt.Fprintf(p.stderr, "%s %v\n", p.formatTag("FAILED"), err)
 }
 
 func (p *eventPrinter) EnsureCanceled(rawURL, outPath string) {
@@ -429,6 +461,9 @@ func (p *eventPrinter) EnsureCanceled(rawURL, outPath string) {
 		return
 	}
 	p.sawTerminal = true
+	if outPath == "" {
+		outPath = p.outPath
+	}
 	ev := dynaget.Event{
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
 		Event:     "paused",
@@ -479,6 +514,7 @@ func (p *eventPrinter) EnsureCompleted(res *dynaget.Result) {
 		TotalBytes:      res.TotalBytes,
 		Percent:         100,
 		SHA256:          res.SHA256,
+		SelectedIP:      res.SelectedIP,
 		DurationMs:      res.Duration.Milliseconds(),
 	}
 	if p.jsonMode {
@@ -488,43 +524,157 @@ func (p *eventPrinter) EnsureCompleted(res *dynaget.Result) {
 	p.renderHuman(ev)
 }
 
-func (p *eventPrinter) clearLiveLineLocked() {
+func (p *eventPrinter) clearLiveLocked() {
+	if p.tui != nil && p.tui.tuiMode {
+		p.tui.clearDashboardLocked(p.stdout)
+		return
+	}
 	if p.hasLiveLine && p.isTTY {
 		fmt.Fprint(p.stdout, "\r\033[K")
 		p.hasLiveLine = false
 	}
 }
 
+func (p *eventPrinter) formatTag(name string) string {
+	raw := "[" + name + "]"
+	if p.tui == nil || !p.tui.pal.enabled {
+		return raw
+	}
+	pal := p.tui.pal
+	padded := fmt.Sprintf("%-9s", raw)
+	switch name {
+	case "PROBE":
+		return pal.style(colProbeFG, 75, true, padded)
+	case "PREFER":
+		return pal.style(colPreferFG, 141, true, padded)
+	case "STEAL", "MIRROR":
+		return pal.style(colStealFG, 220, true, padded)
+	case "REFRESH":
+		return pal.style(colPreferFG, 141, true, padded)
+	case "DECAY", "PAUSED", "FAILED":
+		return pal.style(colWarnFG, 203, true, padded)
+	case "DONE":
+		return pal.style(colDoneFG, 83, true, padded)
+	default:
+		return raw
+	}
+}
+
 func (p *eventPrinter) renderHuman(ev dynaget.Event) {
+	t := p.tui
+	isTUI := t != nil && t.tuiMode
+
 	switch ev.Event {
 	case "probe":
-		p.clearLiveLineLocked()
+		if t != nil {
+			t.totalBytes = ev.TotalBytes
+			t.server = ev.Server
+			t.etag = ev.ETag
+			if ev.URL != "" {
+				if u, err := url.Parse(ev.URL); err == nil && u.Hostname() != "" {
+					t.host = u.Hostname()
+				}
+			}
+			t.status = "DOWNLOADING"
+		}
+		p.clearLiveLocked()
 		sizeStr := "unknown"
 		if ev.TotalBytes > 0 {
 			sizeStr = formatBytes(ev.TotalBytes)
 		}
-		fmt.Fprintf(p.stdout, "[PROBE] HTTP %d | Size: %s | Range: %v | Server: %s | ETag: %s\n",
-			ev.Status, sizeStr, ev.AcceptRanges, emptyDash(ev.Server), emptyDash(ev.ETag))
+		fmt.Fprintf(p.stdout, "%s HTTP %d | Size: %s | Range: %v | Server: %s | ETag: %s\n",
+			p.formatTag("PROBE"), ev.Status, sizeStr, ev.AcceptRanges, emptyDash(ev.Server), emptyDash(ev.ETag))
+		if isTUI && !t.finalized {
+			t.ensureCursorHiddenLocked(p.stdout)
+			t.renderDashboardLocked(p.stdout)
+		}
+
 	case "prefer_ip":
-		p.clearLiveLineLocked()
-		fmt.Fprintf(p.stdout, "[PREFER] %s -> %s (%s, cached=%v)\n",
-			emptyDash(ev.Host), emptyDash(ev.SelectedIP), emptyDash(ev.Reason), ev.Cached)
+		if t != nil {
+			if ev.Host != "" {
+				t.host = ev.Host
+			}
+			if ev.SelectedIP != "" {
+				t.selectedIP = ev.SelectedIP
+			}
+		}
+		p.clearLiveLocked()
+		speedExtra := ""
+		if ev.ProbeSpeedBps > 0 {
+			speedExtra = fmt.Sprintf(", speed=%s/s", formatBytes(ev.ProbeSpeedBps))
+		}
+		fmt.Fprintf(p.stdout, "%s %s -> %s (%s%s, cached=%v)\n",
+			p.formatTag("PREFER"), emptyDash(ev.Host), emptyDash(ev.SelectedIP), emptyDash(ev.Reason), speedExtra, ev.Cached)
+		if isTUI && !t.finalized {
+			t.renderDashboardLocked(p.stdout)
+		}
+
 	case "segment_steal":
-		p.clearLiveLineLocked()
-		fmt.Fprintf(p.stdout, "[STEAL] worker #%d -> split #%d [%s..%s)\n",
-			ev.ToWorker, ev.FromWorker, formatBytes(ev.NewStart), formatBytes(ev.NewEnd))
+		p.clearLiveLocked()
+		fmt.Fprintf(p.stdout, "%s worker #%d -> split #%d [%s..%s)\n",
+			p.formatTag("STEAL"), ev.ToWorker, ev.FromWorker, formatBytes(ev.NewStart), formatBytes(ev.NewEnd))
+		if isTUI && !t.finalized {
+			t.renderDashboardLocked(p.stdout)
+		}
+
 	case "mirror_switch":
-		p.clearLiveLineLocked()
-		fmt.Fprintf(p.stdout, "[MIRROR] -> %s (%s)\n", ev.URL, emptyDash(ev.Reason))
+		if t != nil && ev.URL != "" {
+			if u, err := url.Parse(ev.URL); err == nil && u.Hostname() != "" {
+				t.host = u.Hostname()
+				t.selectedIP = ""
+			}
+		}
+		p.clearLiveLocked()
+		fmt.Fprintf(p.stdout, "%s -> %s (%s)\n", p.formatTag("MIRROR"), ev.URL, emptyDash(ev.Reason))
+		if isTUI && !t.finalized {
+			t.renderDashboardLocked(p.stdout)
+		}
+
 	case "url_refreshed":
-		p.clearLiveLineLocked()
-		fmt.Fprintf(p.stdout, "[REFRESH] source URL refreshed\n")
+		p.clearLiveLocked()
+		fmt.Fprintf(p.stdout, "%s source URL refreshed\n", p.formatTag("REFRESH"))
+		if isTUI && !t.finalized {
+			t.renderDashboardLocked(p.stdout)
+		}
+
 	case "rate_decay":
-		p.clearLiveLineLocked()
-		fmt.Fprintf(p.stdout, "[DECAY] max_conns -> %d (%s)\n", ev.MaxConnections, emptyDash(ev.Reason))
+		if t != nil && ev.MaxConnections > 0 {
+			t.maxConns = ev.MaxConnections
+		}
+		p.clearLiveLocked()
+		fmt.Fprintf(p.stdout, "%s max_conns -> %d (%s)\n", p.formatTag("DECAY"), ev.MaxConnections, emptyDash(ev.Reason))
+		if isTUI && !t.finalized {
+			t.renderDashboardLocked(p.stdout)
+		}
+
 	case "progress":
 		now := time.Now()
-		// 非交互终端节流为每秒最多一行进度日志，交互终端高频刷新单行进度条。
+		if t != nil {
+			t.lastProgress = ev
+			t.hasProgress = true
+			if ev.TotalBytes > 0 {
+				t.totalBytes = ev.TotalBytes
+			}
+			if ev.MaxConnections > 0 {
+				t.maxConns = ev.MaxConnections
+			}
+			if ev.SelectedIP != "" {
+				t.selectedIP = ev.SelectedIP
+			}
+			if !t.finalized {
+				t.status = "DOWNLOADING"
+			}
+		}
+		if isTUI {
+			// 限制帧间隔，避免事件突发时高频重绘闪烁。
+			if t.dashLines > 0 && now.Sub(t.lastRenderTime) < 80*time.Millisecond {
+				return
+			}
+			t.ensureCursorHiddenLocked(p.stdout)
+			t.renderDashboardLocked(p.stdout)
+			return
+		}
+		// 简洁模式/非交互终端输出单行进度；非交互管道节流为每秒一行。
 		if !p.isTTY && !p.lastProgress.IsZero() && now.Sub(p.lastProgress) < time.Second {
 			return
 		}
@@ -536,21 +686,108 @@ func (p *eventPrinter) renderHuman(ev dynaget.Event) {
 		} else {
 			fmt.Fprintln(p.stdout, line)
 		}
+
 	case "paused":
-		p.clearLiveLineLocked()
-		fmt.Fprintf(p.stdout, "[PAUSED] %s (%s / %s, resume saved to .part)\n",
-			emptyDash(ev.Path), formatBytes(ev.DownloadedBytes), formatTotal(ev.TotalBytes))
+		outPath := ev.Path
+		if outPath == "" {
+			outPath = p.outPath
+		}
+		if t != nil {
+			t.status = "PAUSED"
+			if outPath == "" {
+				outPath = t.filename
+			}
+			if ev.DownloadedBytes > 0 {
+				t.lastProgress.DownloadedBytes = ev.DownloadedBytes
+			}
+			if ev.TotalBytes > 0 {
+				t.totalBytes = ev.TotalBytes
+				t.lastProgress.TotalBytes = ev.TotalBytes
+			}
+			if ev.Percent > 0 {
+				t.lastProgress.Percent = ev.Percent
+			}
+		}
+		dlBytes := ev.DownloadedBytes
+		totBytes := ev.TotalBytes
+		if t != nil && dlBytes == 0 {
+			dlBytes = t.lastProgress.DownloadedBytes
+		}
+		if t != nil && totBytes == 0 {
+			totBytes = t.totalBytes
+		}
+
+		if isTUI {
+			t.renderDashboardLocked(p.stdout)
+			t.dashLines = 0
+			t.finalized = true
+			t.restoreCursorLocked(p.stdout)
+			fmt.Fprintf(p.stdout, "\n%s %s (%s / %s, resume saved to .part)\n",
+				p.formatTag("PAUSED"), emptyDash(outPath), formatBytes(dlBytes), formatTotal(totBytes))
+			return
+		}
+		p.clearLiveLocked()
+		fmt.Fprintf(p.stdout, "%s %s (%s / %s, resume saved to .part)\n",
+			p.formatTag("PAUSED"), emptyDash(outPath), formatBytes(dlBytes), formatTotal(totBytes))
+
 	case "completed":
-		p.clearLiveLineLocked()
-		fmt.Fprintf(p.stdout, "[DONE] %s | %s | avg %s/s | sha256=%s | %.2fs\n",
-			emptyDash(ev.Path),
+		outPath := ev.Path
+		if outPath == "" {
+			outPath = p.outPath
+		}
+		if t != nil {
+			t.status = "COMPLETED"
+			if ev.Path != "" {
+				t.filename = filepath.Base(ev.Path)
+			}
+			if ev.TotalBytes > 0 {
+				t.totalBytes = ev.TotalBytes
+			}
+			if ev.SelectedIP != "" {
+				t.selectedIP = ev.SelectedIP
+			}
+		}
+		if isTUI {
+			t.renderDashboardLocked(p.stdout)
+			t.dashLines = 0
+			t.finalized = true
+			t.restoreCursorLocked(p.stdout)
+			fmt.Fprintf(p.stdout, "\n%s %s | %s | avg %s/s | sha256=%s | %.2fs\n",
+				p.formatTag("DONE"),
+				emptyDash(outPath),
+				formatBytes(ev.TotalBytes),
+				formatAvgSpeed(ev.TotalBytes, ev.DurationMs),
+				shortHash(ev.SHA256),
+				float64(ev.DurationMs)/1000.0)
+			return
+		}
+		p.clearLiveLocked()
+		fmt.Fprintf(p.stdout, "%s %s | %s | avg %s/s | sha256=%s | %.2fs\n",
+			p.formatTag("DONE"),
+			emptyDash(outPath),
 			formatBytes(ev.TotalBytes),
 			formatAvgSpeed(ev.TotalBytes, ev.DurationMs),
 			shortHash(ev.SHA256),
 			float64(ev.DurationMs)/1000.0)
+
 	case "failed":
-		p.clearLiveLineLocked()
-		fmt.Fprintf(p.stderr, "[FAILED] %s\n", emptyDash(ev.Error))
+		if t != nil {
+			t.status = "FAILED"
+		}
+		if isTUI {
+			if t.hasProgress || t.totalBytes > 0 {
+				t.renderDashboardLocked(p.stdout)
+				t.dashLines = 0
+				fmt.Fprintln(p.stdout)
+			} else {
+				t.clearDashboardLocked(p.stdout)
+			}
+			t.finalized = true
+			t.restoreCursorLocked(p.stdout)
+		} else {
+			p.clearLiveLocked()
+		}
+		fmt.Fprintf(p.stderr, "%s %s\n", p.formatTag("FAILED"), emptyDash(ev.Error))
 	}
 }
 
