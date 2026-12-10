@@ -5,7 +5,7 @@
 ## 1. 仓库初始化与工程骨架
 
 - [ ] 1.1 创建 Go 模块（`go.mod`，Go 1.22+，按效果需要引入必要第三方库）、`MIT` 协议 `LICENSE` 文件、`README.md` 与基础包结构（`pkg/dynaget`、`cmd/dynaget`），运行 `go build ./...` 验证编译通过
-- [ ] 1.2 为后续项目维护补充规范文档（`.gitignore` 与仓库 `AGENTS.md`），运行 `openspec validate --all --strict` 验证仓库规格校验通过
+- [x] 1.2 补充仓库级规范文档（`.gitignore` 与仓库 `AGENTS.md`）并调整 `LICENSE` 署名为 `wok0088`，运行 `openspec validate --all --strict` 验证仓库规格校验通过
 
 ## 2. 断点落盘与元数据管理
 

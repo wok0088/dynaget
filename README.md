@@ -2,7 +2,7 @@
 
 一个使用 Go 实现的高速 HTTP(S) 动态分段下载引擎与命令行工具，参考 Neat Download Manager（NDM）的动态分段与断点恢复设计，同时针对跨网慢速节点与工程化嵌入场景做了增强。
 
-> 当前状态：正在通过 OpenSpec 敲定核心规格与设计方案，详见 `openspec/changes/initial-ndm-core-engine/`。
+> 当前状态：已完成 OpenSpec 核心规格设计、架构图谱与终端视觉原型（见 `openspec/changes/initial-ndm-core-engine/` 与 [终端交互原型](docs/prototypes/cli-terminal-prototype.html)），待验收确认后进入编码开发阶段。
 
 ## 规划核心特性
 
