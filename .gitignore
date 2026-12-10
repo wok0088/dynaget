@@ -1,0 +1,13 @@
+.DS_Store
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+*.part
+*.part.meta
+*.part.meta.tmp
+/dynaget
+/bin/
+/dist/
