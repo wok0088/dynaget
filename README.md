@@ -117,6 +117,30 @@ func main() {
 | `curl -fSL`（单线程基线） | `20.09s` | `6.88 MiB/s` | `7,213,641 B/s`，`SHA-256` 与 `dynaget` 完全一致 |
 | `dynaget` 真实 `SIGINT` 中断后重启续传 | `8.81s` | - | 中断返回退出码 `130` 并保留 `.part`/`.part.meta`，续传完毕后自动清理临时文件且 `SHA-256` 完全一致 |
 
+## 版本管理与发布
+
+- 版本号以根目录 [VERSION](VERSION) 与语义化 Git Tag（`vX.Y.Z`）为准，变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+- 本地带版本信息编译与安装：
+
+```bash
+make build      # 注入当前版本、commit 与构建时间编译 ./dynaget
+make install    # 安装到 $GOPATH/bin/dynaget
+make build-all  # 交叉编译 macOS / Linux / Windows 产物到 dist/ 并生成 checksums.txt
+```
+
+- 升级到最新版（已安装 Go 工具链）：
+
+```bash
+go install github.com/wok0088/dynaget/cmd/dynaget@latest
+```
+
+- 发版打标签流程（推 Tag 将触发 `.github/workflows/release.yml` 自动构建多端包并发布 GitHub Release）：
+
+```bash
+make tag V=0.1.1
+git push origin main v0.1.1
+```
+
 ## 架构文档与原型
 
 - 核心规格与设计文档：`openspec/specs/`（及初始设计归档记录 `openspec/changes/archive/`）

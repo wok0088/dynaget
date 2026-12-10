@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run test suite
+        run: go test -count=1 -race ./...
+      - name: Build multi-platform binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          COMMIT="$(git rev-parse --short HEAD)"
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          LDFLAGS="-s -w -X main.version=${TAG} -X main.commit=${COMMIT} -X main.date=${DATE}"
+
+          mkdir -p dist
+          targets=(
+            "darwin/arm64"
+            "darwin/amd64"
+            "linux/amd64"
+            "linux/arm64"
+            "windows/amd64"
+          )
+          for target in "${targets[@]}"; do
+            IFS=/ read -r goos goarch <<< "$target"
+            stage="dist/stage_${goos}_${goarch}"
+            mkdir -p "$stage"
+            ext=""
+            if [ "$goos" = "windows" ]; then
+              ext=".exe"
+            fi
+            GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 \
+              go build -ldflags "$LDFLAGS" -o "${stage}/dynaget${ext}" ./cmd/dynaget
+            cp LICENSE README.md CHANGELOG.md "$stage/"
+            if [ "$goos" = "windows" ]; then
+              (cd "$stage" && zip -q "../dynaget_${TAG}_${goos}_${goarch}.zip" .)
+            else
+              tar -C "$stage" -czf "dist/dynaget_${TAG}_${goos}_${goarch}.tar.gz" .
+            fi
+            rm -rf "$stage"
+          done
+          (cd dist && sha256sum dynaget_* > checksums.txt)
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "dynaget ${GITHUB_REF_NAME}" \
+            --generate-notes

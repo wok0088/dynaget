@@ -279,7 +279,7 @@ func (t *tuiState) buildDashboardString(boxWidth, termRows int) string {
 	if t.status == "COMPLETED" {
 		etaStr = "0s"
 	} else if ev.ETASec > 0 {
-		etaStr = fmt.Sprintf("%ds", ev.ETASec)
+		etaStr = formatETASeconds(ev.ETASec)
 	} else if ev.SpeedBps > 0 && total > downloaded {
 		etaStr = "<1s"
 	}

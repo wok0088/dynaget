@@ -55,6 +55,17 @@ func TestCLIValidationAndVersion(t *testing.T) {
 		t.Fatalf("unexpected version stdout: %q", out.String())
 	}
 
+	origVer, origCommit, origDate := version, commit, date
+	t.Cleanup(func() { version, commit, date = origVer, origCommit, origDate })
+	version = "0.2.3"
+	commit = "abc1234"
+	date = "2026-12-11T00:00:00Z"
+	gotVer := formatVersionOutput()
+	wantVer := "dynaget v0.2.3 (commit abc1234, built 2026-12-11T00:00:00Z)"
+	if gotVer != wantVer {
+		t.Fatalf("formatVersionOutput()=%q, want %q", gotVer, wantVer)
+	}
+
 	out.Reset()
 	errBuf.Reset()
 	if code := runCLI(context.Background(), nil, &out, &errBuf); code != exitErr {
@@ -74,6 +85,22 @@ func TestParseHelpers(t *testing.T) {
 	}
 	if _, err := parseByteSize("-1M"); err == nil {
 		t.Fatalf("expected error for negative byte size")
+	}
+
+	etaCases := map[int64]string{
+		0:     "--",
+		45:    "45s",
+		60:    "1m",
+		137:   "2m17s",
+		3600:  "1h",
+		8262:  "2h17m",
+		86400: "1d",
+		90061: "1d1h",
+	}
+	for sec, want := range etaCases {
+		if got := formatETASeconds(sec); got != want {
+			t.Fatalf("formatETASeconds(%d)=%q, want %q", sec, got, want)
+		}
 	}
 
 	host, ips, err := parseResolveArg("dl.example.com=1.1.1.1,1.0.0.1")

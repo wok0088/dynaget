@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,7 +22,69 @@ import (
 	"github.com/wok0088/dynaget/pkg/dynaget"
 )
 
-const version = "0.1.0"
+// 版本信息可在构建阶段通过 -ldflags "-X main.version=... -X main.commit=... -X main.date=..." 注入。
+var (
+	version = "0.1.0"
+	commit  = ""
+	date    = ""
+)
+
+func resolvedVersionParts() (ver, rev, builtAt string, dirty bool) {
+	ver = strings.TrimSpace(version)
+	rev = strings.TrimSpace(commit)
+	builtAt = strings.TrimSpace(date)
+
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		// 若未通过 ldflags 注入具体 commit（如 go install ...@vX.Y.Z / @main），优先展示模块版本。
+		if mv := strings.TrimSpace(bi.Main.Version); mv != "" && mv != "(devel)" && rev == "" {
+			ver = mv
+		}
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				if rev == "" && len(s.Value) >= 7 {
+					rev = s.Value[:7]
+				}
+			case "vcs.time":
+				if builtAt == "" {
+					builtAt = s.Value
+				}
+			case "vcs.modified":
+				dirty = s.Value == "true"
+			}
+		}
+	}
+
+	if ver == "" {
+		ver = "dev"
+	} else if ver != "dev" && !strings.HasPrefix(ver, "v") {
+		ver = "v" + ver
+	}
+	return ver, rev, builtAt, dirty
+}
+
+func displayVersion() string {
+	ver, _, _, _ := resolvedVersionParts()
+	return ver
+}
+
+func formatVersionOutput() string {
+	ver, rev, builtAt, dirty := resolvedVersionParts()
+	var extras []string
+	if rev != "" {
+		if dirty && !strings.HasSuffix(rev, "-dirty") {
+			rev += "-dirty"
+		}
+		extras = append(extras, "commit "+rev)
+	}
+	if builtAt != "" {
+		extras = append(extras, "built "+builtAt)
+	}
+	if len(extras) == 0 {
+		return "dynaget " + ver
+	}
+	return fmt.Sprintf("dynaget %s (%s)", ver, strings.Join(extras, ", "))
+}
 
 // exitCode 定义命令行退出状态码。
 const (
@@ -129,7 +192,7 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	positional = append(positional, fs.Args()...)
 
 	if showVersion {
-		fmt.Fprintf(stdout, "dynaget v%s\n", version)
+		fmt.Fprintln(stdout, formatVersionOutput())
 		return exitOK
 	}
 
@@ -204,7 +267,7 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 // printUsage 输出简体中文帮助说明。
 func printUsage(w io.Writer) {
-	fmt.Fprintf(w, `dynaget v%s - 动态分段 HTTP(S) 高速下载器
+	fmt.Fprintf(w, `dynaget %s - 动态分段 HTTP(S) 高速下载器
 
 用法:
   dynaget [选项] <URL>
@@ -229,7 +292,7 @@ func printUsage(w io.Writer) {
   --no-color                 禁用终端颜色
   -v, --version              显示版本
   -h, --help                 显示此帮助
-`, version)
+`, displayVersion())
 }
 
 // splitFlagsAndArgs 将穿插在位置参数前后的选项重排到前方，兼容 URL 在选项前或后的常见用法。
@@ -807,9 +870,9 @@ func (p *eventPrinter) renderHuman(ev dynaget.Event) {
 
 func formatProgressLine(ev dynaget.Event) string {
 	bar := renderBlockBar(ev.TotalBytes, ev.DownloadedBytes, ev.Segments, 24)
-	eta := "--"
-	if ev.ETASec > 0 {
-		eta = fmt.Sprintf("%ds", ev.ETASec)
+	eta := formatETASeconds(ev.ETASec)
+	if ev.ETASec == 0 && ev.SpeedBps > 0 && ev.TotalBytes > ev.DownloadedBytes {
+		eta = "<1s"
 	}
 	return fmt.Sprintf("[%s] %5.1f%% | %s / %s | %s/s | conns %d/%d | ETA %s",
 		bar,
@@ -821,6 +884,38 @@ func formatProgressLine(ev dynaget.Event) string {
 		ev.MaxConnections,
 		eta,
 	)
+}
+
+// formatETASeconds 将剩余秒数格式化为可读的紧凑时长（秒 / 分秒 / 时分 / 天时）。
+func formatETASeconds(sec int64) string {
+	if sec <= 0 {
+		return "--"
+	}
+	if sec < 60 {
+		return fmt.Sprintf("%ds", sec)
+	}
+	if sec < 3600 {
+		m := sec / 60
+		s := sec % 60
+		if s == 0 {
+			return fmt.Sprintf("%dm", m)
+		}
+		return fmt.Sprintf("%dm%ds", m, s)
+	}
+	if sec < 86400 {
+		h := sec / 3600
+		m := (sec % 3600) / 60
+		if m == 0 {
+			return fmt.Sprintf("%dh", h)
+		}
+		return fmt.Sprintf("%dh%dm", h, m)
+	}
+	d := sec / 86400
+	h := (sec % 86400) / 3600
+	if h == 0 {
+		return fmt.Sprintf("%dd", d)
+	}
+	return fmt.Sprintf("%dd%dh", d, h)
 }
 
 // renderBlockBar 根据分段区间或总进度生成轻量字符进度条。
