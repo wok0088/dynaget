@@ -78,21 +78,29 @@ func (p palette) style(rgb [3]int, code256 int, bold bool, text string) string {
 	return p.fg(rgb, code256, bold) + text + p.reset()
 }
 
-// 预定义色调（对齐 docs/prototypes/cli-terminal-prototype.html 视觉稿）。
+// bold 使用终端默认前景色加粗，自动适配深色与浅色背景主题。
+func (p palette) bold(text string) string {
+	if !p.enabled {
+		return text
+	}
+	return "\033[1m" + text + p.reset()
+}
+
+// 预定义色调（兼顾白底浅色与深色终端高对比度可读性）。
 var (
-	colProbeFG   = [3]int{96, 165, 250}  // #60a5fa
-	colPreferFG  = [3]int{192, 132, 252} // #c084fc
-	colStealFG   = [3]int{251, 191, 36}  // #fbbf24
-	colWarnFG    = [3]int{248, 113, 113} // #f87171
-	colDoneFG    = [3]int{74, 222, 128}  // #4ade80
-	colActiveFG  = [3]int{59, 130, 246}  // #3b82f6
+	colProbeFG   = [3]int{37, 99, 235}   // #2563eb
+	colPreferFG  = [3]int{147, 51, 234}  // #9333ea
+	colStealFG   = [3]int{217, 119, 6}   // #d97706
+	colWarnFG    = [3]int{220, 38, 38}   // #dc2626
+	colDoneFG    = [3]int{22, 163, 74}   // #16a34a
+	colActiveFG  = [3]int{37, 99, 235}   // #2563eb
 	colSlowSegFG = [3]int{217, 119, 6}   // #d97706
 	colStealSeg  = [3]int{147, 51, 234}  // #9333ea
 	colDoneSeg   = [3]int{22, 163, 74}   // #16a34a
-	colMutedFG   = [3]int{139, 155, 180} // #8b9bb4
-	colBorderFG  = [3]int{51, 68, 99}    // #334463
-	colDimBarFG  = [3]int{45, 58, 82}    // #2d3a52
-	colBrightFG  = [3]int{241, 245, 249} // #f1f5f9
+	colMutedFG   = [3]int{100, 116, 139} // #64748b
+	colBorderFG  = [3]int{100, 116, 139} // #64748b
+	colDimBarFG  = [3]int{148, 163, 184} // #94a3b8
+	colBadgeFG   = [3]int{255, 255, 255} // #ffffff（深色徽章背景配白字）
 )
 
 func envTermSize(defCols, defRows int) (int, int) {
@@ -112,6 +120,7 @@ type tuiState struct {
 	tuiMode        bool
 	filename       string
 	host           string
+	proxy          string
 	selectedIP     string
 	server         string
 	etag           string
@@ -162,6 +171,16 @@ func (t *tuiState) nodeLabel() string {
 			return fmt.Sprintf("%s (%s)", t.selectedIP, t.host)
 		}
 		return t.selectedIP
+	}
+	if t.proxy != "" {
+		proxyHost := t.proxy
+		if u, err := url.Parse(t.proxy); err == nil && u.Host != "" {
+			proxyHost = u.Host
+		}
+		if t.host != "" {
+			return fmt.Sprintf("proxy %s -> %s", proxyHost, t.host)
+		}
+		return "proxy " + proxyHost
 	}
 	if t.host != "" {
 		return t.host
@@ -274,25 +293,25 @@ func (t *tuiState) buildDashboardString(boxWidth, termRows int) string {
 	b.WriteByte('\n')
 
 	// 1. Summary Card 顶部边框
-	border := func(s string) string { return pal.style(colBorderFG, 239, false, s) }
+	border := func(s string) string { return pal.style(colBorderFG, 244, false, s) }
 	b.WriteString(border("╭" + strings.Repeat("─", boxWidth-2) + "╮"))
 	b.WriteByte('\n')
 
 	// 行 1：文件名 + 状态徽章 | 节点 IP/域名
 	statusStyled := t.styleSummaryStatus(t.status)
-	leftHead := pal.style(colMutedFG, 246, false, "文件: ") +
-		pal.style(colBrightFG, 255, true, truncateDisplay(t.filename, max(14, innerW/2))) +
+	leftHead := pal.style(colMutedFG, 244, false, "文件: ") +
+		pal.bold(truncateDisplay(t.filename, max(14, innerW/2))) +
 		"  " + statusStyled
 	maxRight := max(12, innerW-visibleWidth(leftHead)-8)
-	rightHead := pal.style(colMutedFG, 246, false, "节点: ") +
-		pal.style(colPreferFG, 141, false, truncateDisplay(t.nodeLabel(), maxRight))
+	rightHead := pal.style(colMutedFG, 244, false, "节点: ") +
+		pal.style(colPreferFG, 135, false, truncateDisplay(t.nodeLabel(), maxRight))
 	b.WriteString(border("│ "))
 	b.WriteString(alignLeftRight(leftHead, rightHead, innerW))
 	b.WriteString(border(" │"))
 	b.WriteByte('\n')
 
 	// 行 2：彩色大进度条 + 百分比
-	pctText := pal.style(colBrightFG, 255, true, fmt.Sprintf(" %5.1f%%", pct))
+	pctText := pal.bold(fmt.Sprintf(" %5.1f%%", pct))
 	barW := innerW - visibleWidth(pctText)
 	if barW < 10 {
 		barW = 10
@@ -304,14 +323,14 @@ func (t *tuiState) buildDashboardString(boxWidth, termRows int) string {
 	b.WriteByte('\n')
 
 	// 行 3：已下 / 速率 / 活跃连接 / ETA
-	statsLine := pal.style(colMutedFG, 246, false, "已下: ") +
-		pal.style(colBrightFG, 255, true, fmt.Sprintf("%s / %s", formatBytes(downloaded), formatTotal(total))) +
-		pal.style(colMutedFG, 246, false, "   速率: ") +
-		pal.style(colDoneFG, 83, true, speedStr) +
-		pal.style(colMutedFG, 246, false, "   活跃连接: ") +
-		pal.style(colProbeFG, 75, true, fmt.Sprintf("%d/%d", activeC, maxC)) +
-		pal.style(colMutedFG, 246, false, "   ETA: ") +
-		pal.style(colStealFG, 220, true, etaStr)
+	statsLine := pal.style(colMutedFG, 244, false, "已下: ") +
+		pal.bold(fmt.Sprintf("%s / %s", formatBytes(downloaded), formatTotal(total))) +
+		pal.style(colMutedFG, 244, false, "   速率: ") +
+		pal.style(colDoneFG, 34, true, speedStr) +
+		pal.style(colMutedFG, 244, false, "   活跃连接: ") +
+		pal.style(colProbeFG, 33, true, fmt.Sprintf("%d/%d", activeC, maxC)) +
+		pal.style(colMutedFG, 244, false, "   ETA: ") +
+		pal.style(colStealFG, 172, true, etaStr)
 	b.WriteString(border("│ "))
 	b.WriteString(padRightVisible(truncateANSIDisplay(statsLine, innerW), innerW))
 	b.WriteString(border(" │"))
@@ -321,9 +340,9 @@ func (t *tuiState) buildDashboardString(boxWidth, termRows int) string {
 	b.WriteByte('\n')
 
 	// 2. 全文件分段写入分布 (Block Map)
-	mapHeaderLeft := pal.style(colMutedFG, 246, false,
+	mapHeaderLeft := pal.style(colMutedFG, 244, false,
 		fmt.Sprintf(" 全文件分段写入分布 (0 .. %s)", formatTotal(total)))
-	mapHeaderRight := pal.style(colMutedFG, 246, false, "零合并单 .part 实时映射 ")
+	mapHeaderRight := pal.style(colMutedFG, 244, false, "零合并单 .part 实时映射 ")
 	b.WriteString(alignLeftRight(mapHeaderLeft, mapHeaderRight, boxWidth))
 	b.WriteByte('\n')
 
@@ -338,11 +357,11 @@ func (t *tuiState) buildDashboardString(boxWidth, termRows int) string {
 	b.WriteByte('\n')
 
 	legend := " " +
-		pal.style(colDoneSeg, 34, false, "██") + pal.style(colMutedFG, 246, false, " 已完成段  ") +
-		pal.style(colActiveFG, 33, false, "██") + pal.style(colMutedFG, 246, false, " 正常并发  ") +
-		pal.style(colSlowSegFG, 214, false, "██") + pal.style(colMutedFG, 246, false, " 慢连接段  ") +
-		pal.style(colStealSeg, 135, false, "██") + pal.style(colMutedFG, 246, false, " 空闲接管 (Work Stealing)  ") +
-		pal.style(colDimBarFG, 238, false, "░░") + pal.style(colMutedFG, 246, false, " 未下载")
+		pal.style(colDoneSeg, 34, false, "██") + pal.style(colMutedFG, 244, false, " 已完成段  ") +
+		pal.style(colActiveFG, 33, false, "██") + pal.style(colMutedFG, 244, false, " 正常并发  ") +
+		pal.style(colSlowSegFG, 172, false, "██") + pal.style(colMutedFG, 244, false, " 慢连接段  ") +
+		pal.style(colStealSeg, 135, false, "██") + pal.style(colMutedFG, 244, false, " 空闲接管 (Work Stealing)  ") +
+		pal.style(colDimBarFG, 246, false, "░░") + pal.style(colMutedFG, 244, false, " 未下载")
 	b.WriteString(truncateANSIDisplay(legend, boxWidth))
 	b.WriteByte('\n')
 
@@ -350,11 +369,11 @@ func (t *tuiState) buildDashboardString(boxWidth, termRows int) string {
 	if len(segs) > 0 {
 		b.WriteByte('\n')
 		hdr := formatWorkerRowCols(boxWidth,
-			pal.style(colMutedFG, 246, false, "Worker"),
-			pal.style(colMutedFG, 246, false, "区间 Range"),
-			pal.style(colMutedFG, 246, false, "分段进度"),
-			pal.style(colMutedFG, 246, false, "速率"),
-			pal.style(colMutedFG, 246, false, "状态"),
+			pal.style(colMutedFG, 244, false, "Worker"),
+			pal.style(colMutedFG, 244, false, "区间 Range"),
+			pal.style(colMutedFG, 244, false, "分段进度"),
+			pal.style(colMutedFG, 244, false, "速率"),
+			pal.style(colMutedFG, 244, false, "状态"),
 		)
 		b.WriteString(" " + hdr)
 		b.WriteByte('\n')
@@ -420,15 +439,15 @@ func (t *tuiState) styleSummaryStatus(status string) string {
 	pal := t.pal
 	switch status {
 	case "COMPLETED":
-		return pal.badge(colDoneFG, [3]int{20, 83, 45}, 83, 22, "COMPLETED")
+		return pal.badge(colBadgeFG, [3]int{21, 128, 61}, 255, 28, "COMPLETED")
 	case "PAUSED":
-		return pal.badge(colStealFG, [3]int{120, 53, 15}, 220, 94, "PAUSED")
+		return pal.badge(colBadgeFG, [3]int{180, 83, 9}, 255, 130, "PAUSED")
 	case "FAILED":
-		return pal.badge(colWarnFG, [3]int{127, 29, 29}, 203, 52, "FAILED")
+		return pal.badge(colBadgeFG, [3]int{185, 28, 28}, 255, 124, "FAILED")
 	case "PROBING":
-		return pal.badge(colPreferFG, [3]int{88, 28, 135}, 141, 54, "PROBING")
+		return pal.badge(colBadgeFG, [3]int{126, 34, 206}, 255, 90, "PROBING")
 	default:
-		return pal.badge(colProbeFG, [3]int{30, 58, 138}, 75, 24, "DOWNLOADING")
+		return pal.badge(colBadgeFG, [3]int{29, 78, 216}, 255, 26, "DOWNLOADING")
 	}
 }
 
@@ -471,7 +490,7 @@ func (t *tuiState) renderGradientBar(pct float64, width int) string {
 				sb.WriteString(pal.style([3]int{r, g, bl}, c256, false, "█"))
 			}
 		} else {
-			sb.WriteString(pal.style(colDimBarFG, 238, false, "░"))
+			sb.WriteString(pal.style(colDimBarFG, 246, false, "░"))
 		}
 	}
 	return sb.String()
@@ -485,7 +504,7 @@ func (t *tuiState) renderColoredBlockMap(totalBytes, downloaded int64, segments 
 	if totalBytes <= 0 {
 		half := width / 2
 		return pal.style(colActiveFG, 33, false, strings.Repeat("█", half)) +
-			pal.style(colDimBarFG, 238, false, strings.Repeat("░", width-half))
+			pal.style(colDimBarFG, 246, false, strings.Repeat("░", width-half))
 	}
 
 	var sb strings.Builder
@@ -534,7 +553,7 @@ func (t *tuiState) renderColoredBlockMap(totalBytes, downloaded int64, segments 
 		case hasPartial:
 			sb.WriteString(pal.style(colActiveFG, 33, false, "█"))
 		default:
-			sb.WriteString(pal.style(colDimBarFG, 238, false, "░"))
+			sb.WriteString(pal.style(colDimBarFG, 246, false, "░"))
 		}
 	}
 	return sb.String()
@@ -562,24 +581,24 @@ func (t *tuiState) formatWorkerRow(s dynaget.SegmentSnapshot, avgActive int64, b
 	var statusBadge string
 	switch {
 	case s.State == dynaget.SegmentDone || s.Current >= s.End || t.status == "COMPLETED":
-		statusBadge = pal.badge(colDoneFG, [3]int{20, 83, 45}, 83, 22, "DONE")
+		statusBadge = pal.badge(colBadgeFG, [3]int{21, 128, 61}, 255, 28, "DONE")
 		speedStr = "-"
 	case t.status == "PAUSED":
-		statusBadge = pal.badge(colBrightFG, [3]int{51, 65, 85}, 252, 240, "PAUSED")
+		statusBadge = pal.badge(colBadgeFG, [3]int{71, 85, 105}, 255, 240, "PAUSED")
 		speedStr = "-"
 	case s.State == dynaget.SegmentActive && s.Stolen:
-		statusBadge = pal.badge(colPreferFG, [3]int{88, 28, 135}, 141, 54, "STEAL 接管")
+		statusBadge = pal.badge(colBadgeFG, [3]int{126, 34, 206}, 255, 90, "STEAL 接管")
 	case isSlowSegment(s, avgActive):
-		statusBadge = pal.badge(colStealFG, [3]int{120, 53, 15}, 220, 94, "SLOW")
+		statusBadge = pal.badge(colBadgeFG, [3]int{180, 83, 9}, 255, 130, "SLOW")
 	case s.State == dynaget.SegmentActive:
-		statusBadge = pal.badge(colProbeFG, [3]int{30, 58, 138}, 75, 24, "ACTIVE")
+		statusBadge = pal.badge(colBadgeFG, [3]int{29, 78, 216}, 255, 26, "ACTIVE")
 	default:
-		statusBadge = pal.style(colMutedFG, 246, false, "PENDING")
+		statusBadge = pal.style(colMutedFG, 244, false, "PENDING")
 	}
 
 	return formatWorkerRowCols(boxWidth,
-		pal.style(colBrightFG, 255, false, wLabel),
-		pal.style(colMutedFG, 246, false, rangeStr),
+		pal.bold(wLabel),
+		pal.style(colMutedFG, 244, false, rangeStr),
 		progStr,
 		speedStr,
 		statusBadge,

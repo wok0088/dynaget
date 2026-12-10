@@ -53,18 +53,19 @@ const preferCacheTTL = 24 * time.Hour
 
 // NetworkRouter 封装自定义域名解析拨号、HTTP/1.1 并发策略、代理检测与节点择优缓存。
 type NetworkRouter struct {
-	opts         *Options
-	proxyFunc    func(*http.Request) (*url.URL, error)
-	usesProxy    bool
-	cachePath    string
-	client       *http.Client
-	transport    *http.Transport
-	baseDialer   *net.Dialer
-	mu           sync.RWMutex
-	hostIPs      map[string][]string
-	hostIPIndex  map[string]int
-	badIPCounts  map[string]int
-	cachedMarked map[string]bool
+	opts             *Options
+	proxyFunc        func(*http.Request) (*url.URL, error)
+	usesProxy        bool
+	detectedProxyURL string
+	cachePath        string
+	client           *http.Client
+	transport        *http.Transport
+	baseDialer       *net.Dialer
+	mu               sync.RWMutex
+	hostIPs          map[string][]string
+	hostIPIndex      map[string]int
+	badIPCounts      map[string]int
+	cachedMarked     map[string]bool
 }
 
 // NewNetworkRouter 根据 Options 构建网络路由器与 HTTP 客户端。
@@ -98,16 +99,25 @@ func NewNetworkRouter(opts *Options) (*NetworkRouter, error) {
 		}
 		nr.proxyFunc = http.ProxyURL(parsed)
 		nr.usesProxy = true
-	} else {
+		nr.detectedProxyURL = redactProxyURL(parsed)
+	} else if hasEnvProxyVar() {
 		nr.proxyFunc = http.ProxyFromEnvironment
+	} else {
+		sysProxy := readPlatformSystemProxy()
+		if sysProxy.enabled() {
+			nr.proxyFunc = sysProxy.ProxyForURL
+		} else {
+			nr.proxyFunc = http.ProxyFromEnvironment
+		}
 	}
 
-	// 检查主地址与备用地址是否命中环境变量代理。
+	// 检查主地址与备用地址是否命中环境变量代理或系统代理。
 	if !nr.usesProxy {
 		for _, raw := range append([]string{opts.URL}, opts.MirrorURLs...) {
 			if req, err := http.NewRequest(http.MethodGet, raw, nil); err == nil {
 				if p, err := nr.proxyFunc(req); err == nil && p != nil {
 					nr.usesProxy = true
+					nr.detectedProxyURL = redactProxyURL(p)
 					break
 				}
 			}
@@ -168,6 +178,21 @@ func (n *NetworkRouter) Client() *http.Client {
 // UsesProxy 返回当前是否处于代理模式。
 func (n *NetworkRouter) UsesProxy() bool {
 	return n.usesProxy
+}
+
+// ProxyDisplay 返回用于展示的脱敏代理地址（若直连则为空字符串）。
+func (n *NetworkRouter) ProxyDisplay(rawURL string) string {
+	if n.proxyFunc != nil && rawURL != "" {
+		if req, err := http.NewRequest(http.MethodGet, rawURL, nil); err == nil {
+			if p, err := n.proxyFunc(req); err == nil && p != nil {
+				return redactProxyURL(p)
+			}
+		}
+	}
+	if n.usesProxy {
+		return n.detectedProxyURL
+	}
+	return ""
 }
 
 // CloseIdleConnections 释放空闲网络连接到连接池，用于切换优选节点后重连。

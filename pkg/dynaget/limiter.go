@@ -161,22 +161,42 @@ func (s *SpeedTracker) pruneLocked(now time.Time) {
 
 // FailureWindow 跟踪滑动窗口内分段错误次数，用于在连续故障时降低并发数。
 type FailureWindow struct {
-	mu        sync.Mutex
-	window    time.Duration
-	threshold int
-	times     []time.Time
+	mu          sync.Mutex
+	window      time.Duration
+	cooldown    time.Duration
+	threshold   int
+	times       []time.Time
+	lastDecay   time.Time
+	lastFailure time.Time
 }
 
-// NewFailureWindow 创建连续错误统计窗口。
+// NewFailureWindow 创建连续错误统计窗口（默认带 4 秒防雪崩冷却期）。
 func NewFailureWindow(window time.Duration, threshold int) *FailureWindow {
-	return &FailureWindow{window: window, threshold: threshold}
+	return NewFailureWindowWithCooldown(window, 4*time.Second, threshold)
 }
 
-// Record 记录一次故障，若窗口内次数达到阈值则清空计数并返回 true 触发并发减半。
+// NewFailureWindowWithCooldown 创建带指定冷却期的连续错误统计窗口。
+func NewFailureWindowWithCooldown(window, cooldown time.Duration, threshold int) *FailureWindow {
+	return &FailureWindow{
+		window:    window,
+		cooldown:  cooldown,
+		threshold: threshold,
+	}
+}
+
+// Record 记录一次故障，若窗口内次数达到阈值且已过冷却期，则清空计数并返回 true 触发并发减半。
 func (f *FailureWindow) Record() bool {
 	now := time.Now()
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lastFailure = now
+
+	// 同一波并发超时的尾随错误落在冷却期内时不叠加扣减，防止 8 -> 4 -> 2 -> 1 瞬间雪崩。
+	if !f.lastDecay.IsZero() && f.cooldown > 0 && now.Sub(f.lastDecay) < f.cooldown {
+		f.times = nil
+		return false
+	}
+
 	cutoff := now.Add(-f.window)
 	kept := f.times[:0]
 	for _, t := range f.times {
@@ -188,7 +208,15 @@ func (f *FailureWindow) Record() bool {
 	f.times = kept
 	if len(f.times) >= f.threshold {
 		f.times = nil
+		f.lastDecay = now
 		return true
 	}
 	return false
+}
+
+// LastFailureAt 返回最近一次记录到故障的时间戳。
+func (f *FailureWindow) LastFailureAt() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastFailure
 }

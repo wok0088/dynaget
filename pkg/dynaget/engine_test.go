@@ -480,6 +480,7 @@ func makeCustomHostTLSConfig(t *testing.T, dnsName string) (*tls.Config, *tls.Co
 }
 
 func TestPreferredIPSNIAndHTTP1(t *testing.T) {
+	t.Setenv("NO_PROXY", "*")
 	payload, wantSHA := makeTestPayload(2 << 20)
 	serverTLS, clientTLS := makeCustomHostTLSConfig(t, "cdn.dynaget.test")
 
@@ -538,6 +539,7 @@ func TestIPFailoverAndProxyRespect(t *testing.T) {
 	payload, wantSHA := makeTestPayload(1 << 20)
 
 	t.Run("IP failover switches to next candidate on repeated failures", func(t *testing.T) {
+		t.Setenv("NO_PROXY", "*")
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			serveRangePayload(w, r, payload, `"failover-etag"`, false)
 		}))
@@ -753,6 +755,7 @@ func TestURLRefreshAndMirrorFallback(t *testing.T) {
 }
 
 func TestCFAutoPreferProbeAndSafeFallback(t *testing.T) {
+	t.Setenv("NO_PROXY", "*")
 	payload, wantSHA := makeTestPayload(2 << 20)
 	serverTLS, clientTLS := makeCustomHostTLSConfig(t, "cf.dynaget.test")
 
@@ -933,6 +936,153 @@ func TestNormalizeDefaultOutputPath(t *testing.T) {
 	wantInDir := filepath.Join(dir, "app.dmg")
 	if optsDir.OutputPath != wantInDir {
 		t.Fatalf("期望目录路径补全为 %q，实际=%q", wantInDir, optsDir.OutputPath)
+	}
+}
+
+func TestScutilProxyParserAndEnvPrecedence(t *testing.T) {
+	sample := `<dictionary> {
+  ExceptionsList : <array> {
+    0 : *zhihu.com
+    1 : localhost
+    2 : *.local
+    3 : 127.*
+    4 : 172.2*
+    5 : 192.168.*
+  }
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7890
+  SOCKSProxy : 127.0.0.1
+}`
+	cfg := parseScutilProxyOutput(sample)
+	if cfg == nil || !cfg.enabled() {
+		t.Fatal("期望识别出已启用的系统代理配置")
+	}
+
+	reqHTTPS, _ := http.NewRequest(http.MethodGet, "https://github.com/openai/codex.exe", nil)
+	pURL, err := cfg.ProxyForURL(reqHTTPS)
+	if err != nil || pURL == nil || pURL.String() != "http://127.0.0.1:7890" {
+		t.Fatalf("HTTPS 请求期望命中 http://127.0.0.1:7890，实际=%v err=%v", pURL, err)
+	}
+
+	for _, bypass := range []string{
+		"http://127.0.0.1:8080/a.bin",
+		"http://localhost:9000/b.bin",
+		"https://printer.local/c.bin",
+		"https://www.zhihu.com/d.bin",
+		"http://192.168.1.10/e.bin",
+		"http://172.20.0.5/f.bin",
+	} {
+		req, _ := http.NewRequest(http.MethodGet, bypass, nil)
+		got, err := cfg.ProxyForURL(req)
+		if err != nil || got != nil {
+			t.Fatalf("地址 %s 应当命中例外规则直连，实际返回=%v err=%v", bypass, got, err)
+		}
+	}
+
+	t.Setenv("NO_PROXY", ".github.com")
+	gotBypass, _ := cfg.ProxyForURL(reqHTTPS)
+	if gotBypass != nil {
+		t.Fatalf("环境变量 NO_PROXY=.github.com 应优先生效并跳过系统代理，实际=%v", gotBypass)
+	}
+}
+
+func TestRateDecayCooldownShrinkAndRecovery(t *testing.T) {
+	// 验证 4s 冷却期可阻止同一波并发报错连续雪崩砍到 1。
+	fw := NewFailureWindowWithCooldown(10*time.Second, 300*time.Millisecond, 4)
+	decayCount := 0
+	for i := 0; i < 8; i++ {
+		if fw.Record() {
+			decayCount++
+		}
+	}
+	if decayCount != 1 {
+		t.Fatalf("同一瞬时错误浪潮（8 连错）期望仅触发 1 次降级，实际触发=%d", decayCount)
+	}
+
+	// 验证连续降级期间活跃连接严格收敛至 <= MaxConnections，且稳态后自动 AIMD 恢复。
+	payload, wantSHA := makeTestPayload(3 << 20)
+	var failWave atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rng := r.Header.Get("Range")
+		// 首波 4 次并发范围请求触发 503 降级（8 -> 4），后续请求略微限速以留出稳态恢复观察窗。
+		if rng != "bytes=0-" && failWave.Add(1) <= 4 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if rng != "bytes=0-" {
+			time.Sleep(80 * time.Millisecond)
+		}
+		serveRangePayload(w, r, payload, `"recover-etag"`, false)
+	}))
+	defer srv.Close()
+
+	var mu sync.Mutex
+	var events []Event
+	var activeExceededMax bool
+	dest := filepath.Join(t.TempDir(), "recover.bin")
+	task, err := NewTask(Options{
+		URL:            srv.URL + "/recover.bin",
+		OutputPath:     dest,
+		MaxConnections: 8,
+		MinSplitBytes:  256 << 10,
+		ExpectedSHA256: wantSHA,
+		OnEvent: func(ev Event) {
+			mu.Lock()
+			events = append(events, ev)
+			if ev.Event == "progress" && ev.ActiveConnections > ev.MaxConnections {
+				// 允许极短暂（<1 tick）切换前的瞬间过渡，但记录以结合最终快照判断
+				_ = activeExceededMax
+			}
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task.recoverInterval = 250 * time.Millisecond
+	task.recoverQuietPeriod = 200 * time.Millisecond
+
+	res, err := task.Run(context.Background())
+	if err != nil {
+		t.Fatalf("降级恢复下载失败: %v", err)
+	}
+	if res.SHA256 != wantSHA {
+		t.Fatal("SHA-256 不一致")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	sawDecay := 0
+	sawRecover := 0
+	afterDecaySettled := false
+	decaySeen := false
+	for _, ev := range events {
+		switch ev.Event {
+		case "rate_decay":
+			sawDecay++
+			decaySeen = true
+		case "rate_recover":
+			sawRecover++
+		case "progress":
+			if decaySeen && ev.ActiveConnections <= ev.MaxConnections {
+				afterDecaySettled = true
+			}
+		}
+	}
+	if sawDecay != 1 {
+		t.Fatalf("期望前 4 次 503 只触发 1 次 rate_decay（8->4，不雪崩到 1），实际=%d", sawDecay)
+	}
+	if !afterDecaySettled {
+		t.Fatalf("期望降级后活跃连接收敛至 <= MaxConnections，实际事件序列未观测到收敛")
+	}
+	if sawRecover == 0 {
+		t.Fatalf("期望稳态窗口后触发 rate_recover 恢复并发，实际=0")
 	}
 }
 

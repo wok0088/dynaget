@@ -237,6 +237,7 @@ type Event struct {
 	ETag              string            `json:"etag,omitempty"`
 	AcceptRanges      bool              `json:"accept_ranges,omitempty"`
 	Server            string            `json:"server,omitempty"`
+	Proxy             string            `json:"proxy,omitempty"`
 	Host              string            `json:"host,omitempty"`
 	SelectedIP        string            `json:"selected_ip,omitempty"`
 	Reason            string            `json:"reason,omitempty"`

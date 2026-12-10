@@ -17,9 +17,11 @@ import (
 )
 
 const (
-	readBufferSize = 32 << 10
+	readBufferSize  = 32 << 10
 	maxSegmentRetry = 5
 )
+
+var errWorkerYield = errors.New("worker yielded due to concurrency reduction")
 
 type runtimeSegment struct {
 	Segment
@@ -28,6 +30,8 @@ type runtimeSegment struct {
 	stolen      bool
 	lastAt      time.Time
 	lastBytes   int64
+	cancel      context.CancelFunc
+	yielded     bool
 }
 
 type probeResult struct {
@@ -65,8 +69,12 @@ type Task struct {
 	segments      []*runtimeSegment
 	nextSegID     int
 
-	activeLimit   int
-	activeWorkers int
+	activeLimit        int
+	ceilingLimit       int
+	lastDecayAt        time.Time
+	recoverInterval    time.Duration
+	recoverQuietPeriod time.Duration
+	activeWorkers      int
 	serverHeader  string
 	cfProbeDone   bool
 
@@ -105,10 +113,13 @@ func NewTask(opts Options) (*Task, error) {
 		router:      router,
 		limiter:     NewDynamicLimiter(opts.RateLimitBps),
 		speed:       NewSpeedTracker(5 * time.Second),
-		failWindow:  NewFailureWindow(10*time.Second, 3),
-		sources:     sources,
-		activeLimit: opts.MaxConnections,
-		doneCh:      make(chan struct{}),
+		failWindow:   NewFailureWindow(10*time.Second, 4),
+		sources:      sources,
+		activeLimit:        opts.MaxConnections,
+		ceilingLimit:       opts.MaxConnections,
+		recoverInterval:    12 * time.Second,
+		recoverQuietPeriod: 10 * time.Second,
+		doneCh:             make(chan struct{}),
 		notifyCh:    make(chan struct{}, 16),
 	}
 	return t, nil
@@ -123,7 +134,12 @@ func (t *Task) SetMaxConnections(n int) {
 		n = MaxAllowedConnections
 	}
 	t.mu.Lock()
+	old := t.activeLimit
+	t.ceilingLimit = n
 	t.activeLimit = n
+	if n < old {
+		t.shrinkExcessWorkersLocked(nil)
+	}
 	t.mu.Unlock()
 	t.wake()
 }
@@ -174,6 +190,7 @@ func (t *Task) Run(ctx context.Context) (*Result, error) {
 		ETag:         strings.Trim(firstProbe.ETag, `"`),
 		AcceptRanges: firstProbe.SupportsRange,
 		Server:       firstProbe.ServerHeader,
+		Proxy:        t.router.ProxyDisplay(firstProbe.URL),
 	})
 
 	if ip, cached := t.router.CurrentIP(hostFromURL(firstProbe.URL)); ip != "" && cached {
@@ -664,10 +681,20 @@ func (t *Task) workerLoop(ctx, epochCtx context.Context, epochGen uint64, seg *r
 	var stolenSeg *Segment
 	for {
 		if seg != nil {
-			err := t.processSegment(ctx, epochCtx, seg, preResp)
+			segCtx, segCancel := context.WithCancel(epochCtx)
+			t.mu.Lock()
+			seg.cancel = segCancel
+			seg.yielded = false
+			t.mu.Unlock()
+
+			err := t.processSegment(ctx, epochCtx, segCtx, seg, preResp)
+			segCancel()
 			preResp = nil
 			t.releaseSegmentPending(seg)
 			if err != nil {
+				if errors.Is(err, errWorkerYield) {
+					return
+				}
 				if ctx.Err() != nil || epochCtx.Err() != nil {
 					return
 				}
@@ -709,18 +736,29 @@ func (t *Task) workerLoop(ctx, epochCtx context.Context, epochGen uint64, seg *r
 	}
 }
 
-func (t *Task) processSegment(ctx, epochCtx context.Context, seg *runtimeSegment, preResp *http.Response) error {
+func (t *Task) processSegment(ctx, epochCtx, segCtx context.Context, seg *runtimeSegment, preResp *http.Response) error {
 	buf := make([]byte, readBufferSize)
 	retry := 0
 
 	for {
-		if ctx.Err() != nil || epochCtx.Err() != nil {
-			return nil
-		}
-
 		t.mu.Lock()
+		yielded := seg.yielded
 		cur := seg.Current
 		end := seg.End
+		if yielded {
+			t.mu.Unlock()
+			if preResp != nil {
+				_ = preResp.Body.Close()
+			}
+			return errWorkerYield
+		}
+		if ctx.Err() != nil || epochCtx.Err() != nil {
+			t.mu.Unlock()
+			if preResp != nil {
+				_ = preResp.Body.Close()
+			}
+			return nil
+		}
 		if cur >= end {
 			seg.State = SegmentDone
 			seg.speedBps = 0
@@ -744,15 +782,18 @@ func (t *Task) processSegment(ctx, epochCtx context.Context, seg *runtimeSegment
 		} else {
 			usedURL = t.currentSourceURL()
 			gen = t.currentURLGen()
-			resp, err = t.openRangeStream(epochCtx, usedURL, cur, end-1)
+			resp, err = t.openRangeStream(segCtx, usedURL, cur, end-1)
 		}
 
 		if err != nil {
 			if ctx.Err() != nil || epochCtx.Err() != nil {
 				return nil
 			}
+			if t.isSegYielded(seg) {
+				return errWorkerYield
+			}
 			retry++
-			if handleErr := t.handleSegmentFailure(ctx, hostFromURL(usedURL), retry); handleErr != nil {
+			if handleErr := t.handleSegmentFailure(ctx, hostFromURL(usedURL), retry, seg); handleErr != nil {
 				return handleErr
 			}
 			continue
@@ -769,7 +810,7 @@ func (t *Task) processSegment(ctx, epochCtx context.Context, seg *runtimeSegment
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 			_ = resp.Body.Close()
 			retry++
-			if handleErr := t.handleSegmentFailure(ctx, hostFromURL(usedURL), retry); handleErr != nil {
+			if handleErr := t.handleSegmentFailure(ctx, hostFromURL(usedURL), retry, seg); handleErr != nil {
 				return handleErr
 			}
 			continue
@@ -782,7 +823,7 @@ func (t *Task) processSegment(ctx, epochCtx context.Context, seg *runtimeSegment
 		if resp.StatusCode != http.StatusPartialContent {
 			_ = resp.Body.Close()
 			retry++
-			if handleErr := t.handleSegmentFailure(ctx, hostFromURL(usedURL), retry); handleErr != nil {
+			if handleErr := t.handleSegmentFailure(ctx, hostFromURL(usedURL), retry, seg); handleErr != nil {
 				return handleErr
 			}
 			continue
@@ -799,9 +840,12 @@ func (t *Task) processSegment(ctx, epochCtx context.Context, seg *runtimeSegment
 		}
 
 		// 正常读取该段直到到达 seg.End 或遇到断开
-		streamErr := t.streamSegmentBody(ctx, epochCtx, seg, resp.Body, buf)
+		streamErr := t.streamSegmentBody(ctx, segCtx, seg, resp.Body, buf)
 		_ = resp.Body.Close()
 		if streamErr == nil {
+			if t.isSegYielded(seg) {
+				return errWorkerYield
+			}
 			retry = 0
 			// 若确实完成 seg.End，外层循环下一次检查 cur >= end 就会安全退出
 			continue
@@ -809,8 +853,11 @@ func (t *Task) processSegment(ctx, epochCtx context.Context, seg *runtimeSegment
 		if ctx.Err() != nil || epochCtx.Err() != nil {
 			return nil
 		}
+		if t.isSegYielded(seg) {
+			return errWorkerYield
+		}
 		retry++
-		if handleErr := t.handleSegmentFailure(ctx, hostFromURL(usedURL), retry); handleErr != nil {
+		if handleErr := t.handleSegmentFailure(ctx, hostFromURL(usedURL), retry, seg); handleErr != nil {
 			return handleErr
 		}
 	}
@@ -924,7 +971,58 @@ func (t *Task) fallbackToSingleConnectionIfIgnoredRange(ctx context.Context, cur
 	return t.runSingleStream(ctx, resp)
 }
 
-func (t *Task) handleSegmentFailure(ctx context.Context, host string, retry int) error {
+func (t *Task) isSegYielded(seg *runtimeSegment) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return seg.yielded
+}
+
+func (t *Task) shrinkExcessWorkersLocked(preferYield *runtimeSegment) bool {
+	var active []*runtimeSegment
+	selfYield := false
+	for _, s := range t.segments {
+		if s.State == SegmentActive && !s.yielded {
+			active = append(active, s)
+		}
+	}
+	if len(active) <= t.activeLimit {
+		return false
+	}
+
+	if preferYield != nil && preferYield.State == SegmentActive && !preferYield.yielded {
+		preferYield.yielded = true
+		if preferYield.cancel != nil {
+			preferYield.cancel()
+		}
+		selfYield = true
+		filtered := active[:0]
+		for _, s := range active {
+			if s != preferYield {
+				filtered = append(filtered, s)
+			}
+		}
+		active = filtered
+	}
+
+	// 若活跃并发仍高于上限，优先撤下速率最低的超额分段，使活跃连接数立刻回落到 activeLimit 以内。
+	for len(active) > t.activeLimit {
+		slowIdx := 0
+		for i := 1; i < len(active); i++ {
+			if active[i].speedBps < active[slowIdx].speedBps {
+				slowIdx = i
+			}
+		}
+		victim := active[slowIdx]
+		victim.yielded = true
+		if victim.cancel != nil {
+			victim.cancel()
+		}
+		active = append(active[:slowIdx], active[slowIdx+1:]...)
+	}
+	return selfYield
+}
+
+func (t *Task) handleSegmentFailure(ctx context.Context, host string, retry int, seg *runtimeSegment) error {
 	ip, _ := t.router.CurrentIP(host)
 	if switched, newIP := t.router.ReportFailure(host, ip); switched {
 		t.router.CloseIdleConnections()
@@ -941,13 +1039,26 @@ func (t *Task) handleSegmentFailure(ctx context.Context, host string, retry int)
 		if t.activeLimit > 1 {
 			t.activeLimit = max(1, t.activeLimit/2)
 		}
+		t.lastDecayAt = time.Now()
 		newLimit := t.activeLimit
+		selfYield := t.shrinkExcessWorkersLocked(seg)
 		t.mu.Unlock()
 		t.emit(Event{
 			Event:          "rate_decay",
 			MaxConnections: newLimit,
 			Reason:         "consecutive_errors",
 		})
+		if selfYield {
+			return errWorkerYield
+		}
+	} else {
+		// 若此前已处于降级后的超额状态，当前报错协程主动让出槽位。
+		t.mu.Lock()
+		selfYield := t.shrinkExcessWorkersLocked(seg)
+		t.mu.Unlock()
+		if selfYield {
+			return errWorkerYield
+		}
 	}
 
 	if retry <= maxSegmentRetry {
@@ -1049,6 +1160,8 @@ func (t *Task) acquireSegmentLocked() (assigned *runtimeSegment, stolenFrom int,
 func (t *Task) releaseSegmentPending(seg *runtimeSegment) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	seg.cancel = nil
+	seg.yielded = false
 	if seg.Current >= seg.End {
 		seg.State = SegmentDone
 	} else {
@@ -1064,6 +1177,8 @@ func (t *Task) resetActiveToPending(keepActive *runtimeSegment) {
 		if seg == keepActive {
 			continue
 		}
+		seg.cancel = nil
+		seg.yielded = false
 		if seg.Current >= seg.End {
 			seg.State = SegmentDone
 		} else {
@@ -1175,6 +1290,28 @@ func (t *Task) runMonitorLoop(ctx context.Context, startedAt time.Time) {
 						continue
 					}
 				}
+			}
+
+			// 降级后的稳态探测恢复（AIMD）：连续稳定无新报错且有有效吞吐时逐步恢复 1 个并发槽位。
+			lastFailAt := t.failWindow.LastFailureAt()
+			t.mu.Lock()
+			canRecover := t.acceptsRanges && t.activeLimit < t.ceilingLimit && t.fatalErr == nil &&
+				!t.lastDecayAt.IsZero() && time.Since(t.lastDecayAt) >= t.recoverInterval &&
+				(lastFailAt.IsZero() || time.Since(lastFailAt) >= t.recoverQuietPeriod) && spd > 0
+			var recoveredLimit int
+			if canRecover {
+				t.activeLimit = min(t.ceilingLimit, t.activeLimit+1)
+				t.lastDecayAt = time.Now()
+				recoveredLimit = t.activeLimit
+			}
+			t.mu.Unlock()
+			if recoveredLimit > 0 {
+				t.emit(Event{
+					Event:          "rate_recover",
+					MaxConnections: recoveredLimit,
+					Reason:         "stable_window",
+				})
+				t.wake()
 			}
 
 			// 检查是否主源持续低于备用源切换门槛

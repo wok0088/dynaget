@@ -545,17 +545,15 @@ func (p *eventPrinter) formatTag(name string) string {
 	padded := fmt.Sprintf("%-9s", raw)
 	switch name {
 	case "PROBE":
-		return pal.style(colProbeFG, 75, true, padded)
-	case "PREFER":
-		return pal.style(colPreferFG, 141, true, padded)
+		return pal.style(colProbeFG, 33, true, padded)
+	case "PREFER", "REFRESH":
+		return pal.style(colPreferFG, 135, true, padded)
 	case "STEAL", "MIRROR":
-		return pal.style(colStealFG, 220, true, padded)
-	case "REFRESH":
-		return pal.style(colPreferFG, 141, true, padded)
+		return pal.style(colStealFG, 172, true, padded)
 	case "DECAY", "PAUSED", "FAILED":
-		return pal.style(colWarnFG, 203, true, padded)
-	case "DONE":
-		return pal.style(colDoneFG, 83, true, padded)
+		return pal.style(colWarnFG, 160, true, padded)
+	case "DONE", "RECOVER":
+		return pal.style(colDoneFG, 34, true, padded)
 	default:
 		return raw
 	}
@@ -571,6 +569,7 @@ func (p *eventPrinter) renderHuman(ev dynaget.Event) {
 			t.totalBytes = ev.TotalBytes
 			t.server = ev.Server
 			t.etag = ev.ETag
+			t.proxy = ev.Proxy
 			if ev.URL != "" {
 				if u, err := url.Parse(ev.URL); err == nil && u.Hostname() != "" {
 					t.host = u.Hostname()
@@ -583,8 +582,12 @@ func (p *eventPrinter) renderHuman(ev dynaget.Event) {
 		if ev.TotalBytes > 0 {
 			sizeStr = formatBytes(ev.TotalBytes)
 		}
-		fmt.Fprintf(p.stdout, "%s HTTP %d | Size: %s | Range: %v | Server: %s | ETag: %s\n",
-			p.formatTag("PROBE"), ev.Status, sizeStr, ev.AcceptRanges, emptyDash(ev.Server), emptyDash(ev.ETag))
+		proxySuffix := ""
+		if ev.Proxy != "" {
+			proxySuffix = " | Proxy: " + ev.Proxy
+		}
+		fmt.Fprintf(p.stdout, "%s HTTP %d | Size: %s | Range: %v | Server: %s | ETag: %s%s\n",
+			p.formatTag("PROBE"), ev.Status, sizeStr, ev.AcceptRanges, emptyDash(ev.Server), emptyDash(ev.ETag), proxySuffix)
 		if isTUI && !t.finalized {
 			t.ensureCursorHiddenLocked(p.stdout)
 			t.renderDashboardLocked(p.stdout)
@@ -644,6 +647,16 @@ func (p *eventPrinter) renderHuman(ev dynaget.Event) {
 		}
 		p.clearLiveLocked()
 		fmt.Fprintf(p.stdout, "%s max_conns -> %d (%s)\n", p.formatTag("DECAY"), ev.MaxConnections, emptyDash(ev.Reason))
+		if isTUI && !t.finalized {
+			t.renderDashboardLocked(p.stdout)
+		}
+
+	case "rate_recover":
+		if t != nil && ev.MaxConnections > 0 {
+			t.maxConns = ev.MaxConnections
+		}
+		p.clearLiveLocked()
+		fmt.Fprintf(p.stdout, "%s max_conns -> %d (%s)\n", p.formatTag("RECOVER"), ev.MaxConnections, emptyDash(ev.Reason))
 		if isTUI && !t.finalized {
 			t.renderDashboardLocked(p.stdout)
 		}

@@ -139,6 +139,7 @@ func TestRunCLIDownloadAndJSON(t *testing.T) {
 }
 
 func TestRunCLIResolveAndFlagsAfterURL(t *testing.T) {
+	t.Setenv("NO_PROXY", "*")
 	payload, wantSHA := buildDeterministicBytes(3 * 1024 * 1024)
 	srv := httptest.NewServer(newRangeHandler(payload, `"resolve-etag"`, 0))
 	defer srv.Close()
@@ -403,6 +404,14 @@ func TestTUIRenderMatchesPrototype(t *testing.T) {
 				}
 			}
 
+			// 确保未在普通正文上硬编码近白色文字，而是使用终端自适应加粗 \033[1m。
+			if strings.Contains(frame, "38;2;241;245;249") || strings.Contains(frame, "38;5;255m") {
+				t.Fatalf("unexpected bright white foreground on text (invisible on light terminals)")
+			}
+			if !strings.Contains(frame, "\033[1m") {
+				t.Fatalf("expected adaptive bold ANSI sequence \\033[1m for primary values")
+			}
+
 			// 校验高度受限时自动折叠多余行，防止超过终端高度引发滚动错位。
 			var manySegs []dynaget.SegmentSnapshot
 			for i := 0; i < 16; i++ {
@@ -435,7 +444,9 @@ func TestEventPrinterTUIAndPlainModes(t *testing.T) {
 	p.tui.tuiMode = true
 	p.tui.sizeProvider = func(_ io.Writer) (int, int) { return 96, 30 }
 
-	p.Handle(dynaget.Event{Event: "probe", Status: 206, TotalBytes: 10 << 20, AcceptRanges: true, Server: "cloudflare", ETag: "abc123"})
+	p.Handle(dynaget.Event{Event: "probe", Status: 206, TotalBytes: 10 << 20, AcceptRanges: true, Server: "cloudflare", ETag: "abc123", Proxy: "http://127.0.0.1:7890"})
+	p.Handle(dynaget.Event{Event: "rate_decay", MaxConnections: 4, Reason: "consecutive_errors"})
+	p.Handle(dynaget.Event{Event: "rate_recover", MaxConnections: 5, Reason: "stable_window"})
 	p.Handle(dynaget.Event{Event: "prefer_ip", Host: "dl.aiflow.best", SelectedIP: "104.16.132.229", Reason: "low_initial_speed", ProbeSpeedBps: 12 << 20})
 	p.Handle(dynaget.Event{
 		Event:             "progress",
@@ -467,7 +478,7 @@ func TestEventPrinterTUIAndPlainModes(t *testing.T) {
 		t.Fatalf("expected cursor hide/restore ANSI sequences in TUI output")
 	}
 	plain := stripANSISequences(raw)
-	for _, want := range []string{"[PROBE]", "[PREFER]", "[STEAL]", "[DONE]", "COMPLETED", "app.dmg"} {
+	for _, want := range []string{"[PROBE]", "Proxy: http://127.0.0.1:7890", "[DECAY]", "[RECOVER]", "[PREFER]", "[STEAL]", "[DONE]", "COMPLETED", "app.dmg"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("expected %q in TUI output:\n%s", want, plain)
 		}
