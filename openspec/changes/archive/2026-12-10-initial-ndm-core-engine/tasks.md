@@ -28,7 +28,7 @@
 ## 5. CLI 工具与实测验证
 
 - [x] 5.1 实现 `cmd/dynaget` 命令行工具（支持 `-o` 输出路径、`-n` 并发数、`-resolve` 优选 IP 映射、`--proxy`、`--sha256`、`--limit` 限速、`--force` 及 `--json` 事件流），编写 CLI 集成测试验证正常下载、JSON 行格式输出及 Ctrl+C 中断续传退出码
-- [x] 5.2 使用真实目标地址 `https://dl.aiflow.best/updates/releases/0.2.19-xy.beta.16/mac-arm64/xy-0.2.19-xy.beta.16-mac-arm64.dmg` 进行本地下载与断网续传实测，与 `curl` 单线程对比下载速率，校验文件 `ETag` 与完整性并更新 README 实测说明
+- [x] 5.2 使用真实 Cloudflare CDN 大体积安装包进行本地下载与断网续传实测，与 `curl` 单线程对比下载速率，校验文件 `ETag` 与完整性并更新 README 实测说明
 
 ## Workflow follow-up
 

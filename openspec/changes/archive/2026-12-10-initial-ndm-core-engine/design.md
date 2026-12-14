@@ -2,7 +2,7 @@
 
 ## Context
 
-- 目标是构建一个名为 `dynaget` 的 Go 高速 HTTP(S) 动态分段下载库及 CLI 工具，作为开源项目独立发布，同时作为后续验证和嵌入现有桌面端（`agent-plantform`）或镜像同步服务（`agent-download-service`）的下载核心。
+- 目标是构建一个名为 `dynaget` 的 Go 高速 HTTP(S) 动态分段下载库及 CLI 工具，作为开源项目独立发布，同时可作为跨语言桌面客户端与镜像同步服务的下载核心。
 - 本设计参考了 Neat Download Manager（NDM）1.3 的公开特性与设置交互：
   - **借鉴部分**：① 推荐 8 并发上限（支持 1–32 档位调整）；② 首连接先起步确认能力后渐进扩容；③ 动态分段接管慢连接尾部（Work Stealing）；④ 精确到分段的暂停/恢复续传；⑤ 过期下载链接刷新续传；⑥ 运行期动态调整限速与连接数。
   - **差异取舍与原因**：
@@ -15,7 +15,7 @@
 - **Goals**：
   - 以实际下载速度和稳定性为最高优先级：基于 Go 实现跨平台下载引擎（Windows / macOS / Linux），核心网络以高性能 Go 网络栈实现，如有需要（如抗特定站点 TLS 指纹拦截、终端进度渲染等）可直接引入成熟开源第三方库，不受“纯标准库”约束。
   - 在任意时候主动取消、断网或退出后保留精细进度，重启零字节浪费续传。
-  - 本地通过 `httptest` 严格测试动态劈流、并发写盘不串位、403 刷新链接与异常降并发，并在真实下载地址 `https://dl.aiflow.best/updates/releases/0.2.19-xy.beta.16/mac-arm64/xy-0.2.19-xy.beta.16-mac-arm64.dmg` 上完成速度与完整性实测对比。
+  - 本地通过 `httptest` 严格测试动态劈流、并发写盘不串位、403 刷新链接与异常降并发，并在真实 CDN 大文件地址上完成速度与完整性实测对比。
 - **Non-Goals**：
   - 不做 BT/磁力/P2P 做种、不做 NAT 打洞、不做客户端 GUI、不做阻塞式几十万级全量 IP 扫描。
 
@@ -199,23 +199,23 @@ classDiagram
 - **人类可读终端输出结构示意**：
 
 ```text
-$ dynaget --auto-prefer -n 8 -o xy-mac-arm64.dmg "https://dl.aiflow.best/.../xy-0.2.19-xy.beta.16-mac-arm64.dmg"
+$ dynaget --auto-prefer -n 8 -o app-macos-arm64.dmg "https://cdn.example.com/releases/1.0.0/app-1.0.0-macos-arm64.dmg"
 [PROBE]  GET Range=0- -> HTTP/1.1 206 Partial Content, size=138.2 MiB, etag="6c9e5ca472bce698c4e62932030062d9"
 [PREFER] 触发 CF 轻量抽样优选 -> 命中高速节点 104.16.132.229 (18.4 MiB/s)
 [STEAL]  Worker #1 完成 [0..17.3M]，从慢段 #7 接管尾部 [112.2..120.9M]
 
-文件: xy-mac-arm64.dmg   节点: 104.16.132.229   活跃连接: 8/8
+文件: app-macos-arm64.dmg   节点: 104.16.132.229   活跃连接: 8/8
 [==========================>--------------] 64.2%  88.7 / 138.2 MiB   18.6 MiB/s   ETA 3s
 分段分布: [####====][####====][####====][####====][####====][####====][##..^^][####====]
 ```
 
-- **`--json` 结构化输出事件样例**（供 `agent-plantform` 等外部桌面端逐行读取）：
+- **`--json` 结构化输出事件样例**（供外部桌面端或脚本逐行读取）：
 
 ```json
 {"ts":"2026-12-10T21:48:01Z","event":"probe","status":206,"total_bytes":144888537,"etag":"6c9e5ca472bce698c4e62932030062d9"}
-{"ts":"2026-12-10T21:48:04Z","event":"prefer_ip","host":"dl.aiflow.best","selected_ip":"104.16.132.229","probe_speed_bps":19293798}
+{"ts":"2026-12-10T21:48:04Z","event":"prefer_ip","host":"cdn.example.com","selected_ip":"104.16.132.229","probe_speed_bps":19293798}
 {"ts":"2026-12-10T21:48:07Z","event":"segment_steal","from_worker":7,"to_worker":1,"new_start":117660160,"new_end":126777468}
-{"ts":"2026-12-10T21:48:11Z","event":"completed","path":"xy-mac-arm64.dmg","total_bytes":144888537,"duration_ms":9840}
+{"ts":"2026-12-10T21:48:11Z","event":"completed","path":"app-macos-arm64.dmg","total_bytes":144888537,"duration_ms":9840}
 ```
 
 ---
@@ -262,7 +262,7 @@ $ dynaget --auto-prefer -n 8 -o xy-mac-arm64.dmg "https://dl.aiflow.best/.../xy-
      - **CF 自动优选与安全回退测试**：模拟返回 `server: cloudflare` 与低速触发抽样及抽样全失败安全保持原通道；
      - **HTTP/1.1 多连接并发与 SHA-256 校验测试**：验证实际建立多条 TCP 连接及错摘要拒产出成品。
 2. **真实网络测试**：
-   - 靶标地址：`https://dl.aiflow.best/updates/releases/0.2.19-xy.beta.16/mac-arm64/xy-0.2.19-xy.beta.16-mac-arm64.dmg`（已核实 `Content-Length: 144888537`，强 `ETag: "6c9e5ca472bce698c4e62932030062d9"`，`Accept-Ranges: bytes`）。
+   - 靶标规格：Cloudflare CDN 分发的 `138.2 MiB` 安装包（`Content-Length: 144888537`，强 `ETag`，`Accept-Ranges: bytes`）。
    - 验证维度：默认 8 并发下载速度、与 `curl` 单线程对比耗时、途中 `Ctrl+C` 中断再恢复续传耗费流量与完整性校验结果、以及指定/自动优选 CF IP 拉取测试。
 
 ## Risks / Trade-offs

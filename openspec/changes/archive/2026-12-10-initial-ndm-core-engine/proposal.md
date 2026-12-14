@@ -35,8 +35,8 @@
 
 ## Impact
 
-- 新建独立仓库：`/Users/nil/storage/Code/Project/git_repositories/aiflow-best/dynaget`（跨平台支持 macOS / Windows / Linux，效果优先按需引入成熟开源库）。
-- 不修改现有 `agent-plantform`、`sub2api-private` 与 `agent-download-service` 代码；待本仓库通过本地测试与真实地址 `https://dl.aiflow.best/updates/releases/0.2.19-xy.beta.16/mac-arm64/xy-0.2.19-xy.beta.16-mac-arm64.dmg` 验证后，再按需决定如何集成。
+- 新建独立开源仓库 `dynaget`（跨平台支持 macOS / Windows / Linux，纯标准库零外部依赖）。
+- 独立于上层桌面客户端与服务端仓库维护，通过本地 `httptest` 确定性测试与真实 CDN 大文件实测验证后按版本标签发布集成。
 
 ## 待确认假设（Assumptions）
 

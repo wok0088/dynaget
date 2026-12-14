@@ -82,7 +82,7 @@ func TestProbeRangeAndFallbackSingleStream(t *testing.T) {
 			if r.Header.Get("Range") != "" {
 				rangeCount.Add(1)
 			}
-			// 刻意不在 206 上返回 Accept-Ranges（与 dl.aiflow.best 实测行为一致）
+			// 刻意不在 206 上返回 Accept-Ranges（与常见对象存储 CDN 实测行为一致）
 			serveRangePayload(w, r, payload, `"etag-206"`, true)
 		}))
 		defer srv.Close()
@@ -918,7 +918,7 @@ func TestCFAutoPreferProbeAndSafeFallback(t *testing.T) {
 func TestNormalizeDefaultOutputPath(t *testing.T) {
 	dir := t.TempDir()
 
-	optsEmpty := Options{URL: "https://dl.aiflow.best/updates/app.dmg?exp=123"}
+	optsEmpty := Options{URL: "https://cdn.example.com/updates/app.dmg?exp=123"}
 	if err := optsEmpty.Normalize(); err != nil {
 		t.Fatalf("Normalize 失败: %v", err)
 	}
@@ -927,7 +927,7 @@ func TestNormalizeDefaultOutputPath(t *testing.T) {
 	}
 
 	optsDir := Options{
-		URL:        "https://dl.aiflow.best/updates/app.dmg",
+		URL:        "https://cdn.example.com/updates/app.dmg",
 		OutputPath: dir,
 	}
 	if err := optsDir.Normalize(); err != nil {
@@ -1207,6 +1207,36 @@ func TestPresignedSourceIDResumeAndETagChange(t *testing.T) {
 	})
 	if !errors.Is(err, ErrURLRefreshUnavailable) {
 		t.Fatalf("期望返回 ErrURLRefreshUnavailable 且无死锁，实际=%v", err)
+	}
+
+	// 验证刷新后的新链接缺失强 ETag 时拒绝混拼并报错。
+	weakSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("weak") == "1" {
+			w.Header().Set("ETag", `W/"weak-etag"`)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", len(payloadV1)))
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payloadV1[:1])
+			return
+		}
+		if r.URL.Query().Get("expired") == "1" {
+			http.Error(w, "expired", http.StatusForbidden)
+			return
+		}
+		serveRangePayload(w, r, payloadV1, `"strong-v1"`, false)
+	}))
+	defer weakSrv.Close()
+	taskWeak, err := NewTask(Options{
+		URL:        weakSrv.URL + "/pkg.dmg",
+		OutputPath: filepath.Join(t.TempDir(), "weak.dmg"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskWeak.totalSize = int64(len(payloadV1))
+	taskWeak.etag = `"strong-v1"`
+	if verr := taskWeak.verifyRefreshedURL(context.Background(), weakSrv.URL+"/pkg.dmg?weak=1"); verr == nil {
+		t.Fatalf("刷新链接返回弱 ETag 时应当拒绝通过校验")
 	}
 }
 

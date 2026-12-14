@@ -15,7 +15,7 @@
 
 ## 安装与构建
 
-需要 Go 1.21+（纯标准库，无 CGO 依赖）：
+需要 Go 1.22+（纯标准库，无 CGO 依赖）：
 
 ```bash
 go install github.com/wok0088/dynaget/cmd/dynaget@latest
@@ -33,14 +33,14 @@ go build -o dynaget ./cmd/dynaget
 
 ```bash
 # 1. 最简用法：直接跟 URL，自动提取文件名保存到当前目录
-dynaget https://dl.aiflow.best/updates/releases/0.2.19-xy.beta.16/mac-arm64/xy-0.2.19-xy.beta.16-mac-arm64.dmg
+dynaget https://cdn.example.com/releases/1.0.0/app-1.0.0-macos-arm64.dmg
 
 # 2. 16 并发 + 指定优选 IP 列表 + SHA-256 校验
 dynaget -n 16 \
-  --resolve "dl.aiflow.best=104.16.132.229,172.64.155.1" \
+  --resolve "cdn.example.com=104.16.132.229,172.64.155.1" \
   --sha256 "<expected-sha256>" \
   -o app.dmg \
-  https://dl.aiflow.best/example.dmg
+  https://cdn.example.com/example.dmg
 
 # 3. 开启 Cloudflare 慢流自动抽样优选 + 限速 5 MiB/s + 备用镜像
 dynaget --auto-prefer --limit 5M --mirror https://backup.example.com/app.dmg -o app.dmg https://primary.example.com/app.dmg
@@ -91,8 +91,8 @@ import (
 
 func main() {
 	res, err := dynaget.Download(context.Background(), dynaget.Options{
-		URL:            "https://dl.aiflow.best/updates/releases/0.2.19-xy.beta.16/mac-arm64/xy-0.2.19-xy.beta.16-mac-arm64.dmg",
-		OutputPath:     "./xy-mac-arm64.dmg",
+		URL:            "https://cdn.example.com/releases/1.0.0/app-1.0.0-macos-arm64.dmg",
+		OutputPath:     "./app-macos-arm64.dmg",
 		MaxConnections: 8,
 		OnEvent: func(ev dynaget.Event) {
 			if ev.Event == "progress" {
@@ -111,7 +111,7 @@ func main() {
 
 ## 真实链路实测结果
 
-在本地 macOS 环境针对测试文件 `https://dl.aiflow.best/updates/releases/0.2.19-xy.beta.16/mac-arm64/xy-0.2.19-xy.beta.16-mac-arm64.dmg`（文件大小 `144,888,537` 字节 / `138.2 MiB`，`ETag: "6c9e5ca472bce698c4e62932030062d9"`，`server: cloudflare`）实测结果如下：
+在本地 macOS 环境针对 Cloudflare CDN 分发的 `138.2 MiB` 安装包（`144,888,537` 字节，强 `ETag`，`server: cloudflare`）实测对比结果如下：
 
 | 测试项 | 耗时 | 平均速率 | 输出完整性 / 说明 |
 | --- | --- | --- | --- |
@@ -139,8 +139,8 @@ go install github.com/wok0088/dynaget/cmd/dynaget@latest
 - 发版打标签流程（推 Tag 将触发 `.github/workflows/release.yml` 自动构建多端包并发布 GitHub Release）：
 
 ```bash
-make tag V=0.1.1
-git push origin main v0.1.1
+make tag V=0.1.2
+git push origin main v0.1.2
 ```
 
 ## 架构文档与原型

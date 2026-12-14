@@ -1471,7 +1471,7 @@ func (t *Task) verifyRefreshedURL(ctx context.Context, newURL string) error {
 		return fmt.Errorf("%w：刷新后的新链接返回 HTTP %d", ErrDownloadFailed, resp.StatusCode)
 	}
 	respETag := strings.TrimSpace(resp.Header.Get("ETag"))
-	if IsStrongETag(respETag) && respETag != t.etag {
+	if !IsStrongETag(respETag) || respETag != t.etag {
 		return fmt.Errorf("%w：刷新后的新链接指向不同文件版本", ErrDownloadFailed)
 	}
 	if resp.StatusCode == http.StatusPartialContent {

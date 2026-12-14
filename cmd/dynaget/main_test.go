@@ -373,8 +373,8 @@ func TestTUIRenderMatchesPrototype(t *testing.T) {
 			st := &tuiState{
 				pal:        palette{enabled: true, trueColor: tc.trueColor},
 				tuiMode:    true,
-				filename:   "xy-mac-arm64.dmg",
-				host:       "dl.aiflow.best",
+				filename:   "app-mac-arm64.dmg",
+				host:       "cdn.example.io",
 				selectedIP: "104.16.132.229",
 				totalBytes: total,
 				maxConns:   8,
@@ -398,9 +398,9 @@ func TestTUIRenderMatchesPrototype(t *testing.T) {
 			plain := stripANSISequences(frame)
 
 			for _, kw := range []string{
-				"xy-mac-arm64.dmg",
+				"app-mac-arm64.dmg",
 				"DOWNLOADING",
-				"104.16.132.229 (dl.aiflow.best)",
+				"104.16.132.229 (cdn.example.io)",
 				"60.9%",
 				"全文件分段写入分布",
 				"零合并单 .part 实时映射",
@@ -462,7 +462,7 @@ func TestTUIRenderMatchesPrototype(t *testing.T) {
 func TestEventPrinterTUIAndPlainModes(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	p := newEventPrinter(&stdout, &stderr, printerConfig{
-		targetURL: "https://dl.aiflow.best/app.dmg",
+		targetURL: "https://cdn.example.io/app.dmg",
 		outPath:   "/tmp/app.dmg",
 		maxConns:  8,
 	})
@@ -474,7 +474,7 @@ func TestEventPrinterTUIAndPlainModes(t *testing.T) {
 	p.Handle(dynaget.Event{Event: "probe", Status: 206, TotalBytes: 10 << 20, AcceptRanges: true, Server: "cloudflare", ETag: "abc123", Proxy: "http://127.0.0.1:7890"})
 	p.Handle(dynaget.Event{Event: "rate_decay", MaxConnections: 4, Reason: "consecutive_errors"})
 	p.Handle(dynaget.Event{Event: "rate_recover", MaxConnections: 5, Reason: "stable_window"})
-	p.Handle(dynaget.Event{Event: "prefer_ip", Host: "dl.aiflow.best", SelectedIP: "104.16.132.229", Reason: "low_initial_speed", ProbeSpeedBps: 12 << 20})
+	p.Handle(dynaget.Event{Event: "prefer_ip", Host: "cdn.example.io", SelectedIP: "104.16.132.229", Reason: "low_initial_speed", ProbeSpeedBps: 12 << 20})
 	p.Handle(dynaget.Event{
 		Event:             "progress",
 		DownloadedBytes:   5 << 20,
@@ -540,11 +540,11 @@ func TestEventPrinterTUIAndPlainModes(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if code := runCLI(context.Background(), []string{"--plain", "--no-color", "--sha256", wantSHA, srv.URL + "/xy-mac-arm64.dmg?v=1"}, &stdout, &stderr); code != exitOK {
+	if code := runCLI(context.Background(), []string{"--plain", "--no-color", "--sha256", wantSHA, srv.URL + "/app-mac-arm64.dmg?v=1"}, &stdout, &stderr); code != exitOK {
 		t.Fatalf("runCLI without -o failed: exit=%d stderr=%s", code, stderr.String())
 	}
-	if _, err := os.Stat(filepath.Join(workDir, "xy-mac-arm64.dmg")); err != nil {
-		t.Fatalf("expected auto-derived file xy-mac-arm64.dmg in current dir: %v", err)
+	if _, err := os.Stat(filepath.Join(workDir, "app-mac-arm64.dmg")); err != nil {
+		t.Fatalf("expected auto-derived file app-mac-arm64.dmg in current dir: %v", err)
 	}
 }
 
