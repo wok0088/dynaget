@@ -547,3 +547,155 @@ func TestEventPrinterTUIAndPlainModes(t *testing.T) {
 		t.Fatalf("expected auto-derived file xy-mac-arm64.dmg in current dir: %v", err)
 	}
 }
+
+func TestCLISourceIDAndRefreshURLStdin(t *testing.T) {
+	// 1. 未开启 --json 时传入 --refresh-url-stdin 应立即报错返回退出码 1。
+	var outBuf, errBuf bytes.Buffer
+	code := runCLIWithInput(context.Background(), []string{"--refresh-url-stdin", "https://example.com/a.bin"}, strings.NewReader(""), &outBuf, &errBuf)
+	if code != exitErr || !strings.Contains(errBuf.String(), "--json") {
+		t.Fatalf("期望拒绝缺少 --json 的 --refresh-url-stdin: code=%d stderr=%s", code, errBuf.String())
+	}
+
+	// 2. 多连接下载途中遭遇 403，通过 stdout need_url_refresh + stdin 写入新 URL 单飞换链完成，并验证 --source-id 跨签名续传。
+	payload, wantSHA := buildDeterministicBytes(4 << 20)
+	var activeSig atomic.Value
+	activeSig.Store("sig_phase_1")
+	var reqCount atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		// 第 3 个并发请求起模拟原签名 sig_phase_1 过期，触发 403 管道换链。
+		if n == 3 {
+			activeSig.Store("sig_phase_2")
+		}
+		want, _ := activeSig.Load().(string)
+		if r.URL.Query().Get("sig") != want {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("ETag", `"cli-stdin-refresh-etag"`)
+		w.Header().Set("Accept-Ranges", "bytes")
+		time.Sleep(15 * time.Millisecond)
+		http.ServeContent(w, r, "installer.dmg", time.Unix(1700000000, 0), bytes.NewReader(payload))
+	}))
+	defer srv.Close()
+
+	dest := filepath.Join(t.TempDir(), "installer.dmg")
+	sourceID := "https://mirror.example.test/agents/installer.dmg"
+
+	stdinR, stdinW := io.Pipe()
+	stdoutR, stdoutW := io.Pipe()
+	defer stdinR.Close()
+
+	var refreshEventCount atomic.Int32
+	var completedSeen atomic.Bool
+	scanDone := make(chan error, 1)
+	go func() {
+		defer stdinW.Close()
+		scanner := bufio.NewScanner(stdoutR)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" {
+				continue
+			}
+			var ev dynaget.Event
+			if err := json.Unmarshal([]byte(line), &ev); err != nil {
+				scanDone <- err
+				return
+			}
+			if ev.Event == "need_url_refresh" {
+				refreshEventCount.Add(1)
+				if ev.SourceID != sourceID {
+					scanDone <- fmt.Errorf("expected source_id=%q, got %q", sourceID, ev.SourceID)
+					return
+				}
+				respLine, _ := json.Marshal(map[string]string{
+					"url": srv.URL + "/installer.dmg?sig=sig_phase_2",
+				})
+				_, _ = stdinW.Write(append(respLine, '\n'))
+			}
+			if ev.Event == "completed" {
+				completedSeen.Store(true)
+			}
+		}
+		scanDone <- scanner.Err()
+	}()
+
+	var cliStderr bytes.Buffer
+	exit := runCLIWithInput(context.Background(), []string{
+		"--json",
+		"--refresh-url-stdin",
+		"--source-id", sourceID,
+		"-n", "4",
+		"--min-split", "512K",
+		"--sha256", wantSHA,
+		"-o", dest,
+		srv.URL + "/installer.dmg?sig=sig_phase_1",
+	}, stdinR, stdoutW, &cliStderr)
+	_ = stdoutW.Close()
+
+	if err := <-scanDone; err != nil {
+		t.Fatalf("扫描 CLI NDJSON 输出失败: %v", err)
+	}
+	if exit != exitOK {
+		t.Fatalf("期望管道换链后下载成功退出 0，实际=%d stderr=%s", exit, cliStderr.String())
+	}
+	if refreshEventCount.Load() != 1 || !completedSeen.Load() {
+		t.Fatalf("期望触发 1 次单飞 need_url_refresh 并收到 completed，实际 refresh=%d completed=%v", refreshEventCount.Load(), completedSeen.Load())
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("下载完成文件内容校验失败: err=%v len=%d", err, len(got))
+	}
+
+	// 3. 父进程在收到 need_url_refresh 后返回 error JSON 或 EOF 时，安全失败并保留已有 .part 断点。
+	destFail := filepath.Join(t.TempDir(), "partial-keep.dmg")
+	activeSig.Store("sig_keep_1")
+	reqCount.Store(100) // 不自动过期
+
+	ctxCancel, cancel := context.WithCancel(context.Background())
+	var preOut, preErr bytes.Buffer
+	pr, pw := io.Pipe()
+	go func() {
+		sc := bufio.NewScanner(pr)
+		for sc.Scan() {
+			var ev dynaget.Event
+			if json.Unmarshal([]byte(sc.Text()), &ev) == nil && ev.Event == "progress" && ev.DownloadedBytes >= 512<<10 {
+				cancel()
+			}
+			_, _ = preOut.WriteString(sc.Text() + "\n")
+		}
+	}()
+	preCode := runCLIWithInput(ctxCancel, []string{
+		"--json",
+		"--source-id", sourceID,
+		"-n", "2",
+		"--min-split", "512K",
+		"--limit", "4M",
+		"-o", destFail,
+		srv.URL + "/installer.dmg?sig=sig_keep_1",
+	}, strings.NewReader(""), pw, &preErr)
+	_ = pw.Close()
+	if preCode != exitCanceled {
+		t.Fatalf("期望中断退出码 130，实际=%d", preCode)
+	}
+
+	// 随后用已失效签名续传并在 stdin 关闭 EOF，验证失败退出码 1 且仍保留 .part 与 .part.meta。
+	var eofOut, eofErr bytes.Buffer
+	eofCode := runCLIWithInput(context.Background(), []string{
+		"--json",
+		"--refresh-url-stdin",
+		"--source-id", sourceID,
+		"-o", destFail,
+		srv.URL + "/installer.dmg?sig=expired_on_resume",
+	}, strings.NewReader(""), &eofOut, &eofErr)
+	if eofCode != exitErr {
+		t.Fatalf("stdin EOF 刷新失败应返回退出码 1，实际=%d", eofCode)
+	}
+	if _, err := os.Stat(dynaget.PartPath(destFail)); err != nil {
+		t.Fatalf("刷新失败时必须保留既有 .part 断点文件: %v", err)
+	}
+	if _, err := os.Stat(dynaget.MetaPath(destFail)); err != nil {
+		t.Fatalf("刷新失败时必须保留既有 .part.meta 断点元数据: %v", err)
+	}
+}

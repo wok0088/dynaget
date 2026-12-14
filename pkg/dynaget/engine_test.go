@@ -1086,4 +1086,128 @@ func TestRateDecayCooldownShrinkAndRecovery(t *testing.T) {
 	}
 }
 
+func TestPresignedSourceIDResumeAndETagChange(t *testing.T) {
+	payloadV1, wantSHAV1 := makeTestPayload(4 << 20)
+	payloadV2, wantSHAV2 := makeTestPayload(3 << 20)
+	var currentToken atomic.Value
+	currentToken.Store("sig_token_round_1_secret")
+	var useV2 atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wantSig, _ := currentToken.Load().(string)
+		if r.URL.Query().Get("sig") != wantSig {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+		if useV2.Load() {
+			serveRangePayload(w, r, payloadV2, `"presigned-etag-v2"`, false)
+			return
+		}
+		serveRangePayload(w, r, payloadV1, `"presigned-etag-v1"`, false)
+	}))
+	defer srv.Close()
+
+	dest := filepath.Join(t.TempDir(), "bundle.dmg")
+	canonicalID := "https://mirror.example.test/objects/bundle.dmg"
+
+	// 第 1 轮：限速使下载稳定经过 ~25% 时主动取消，验证 .part.meta 仅记录 source_id 且绝不泄露临时签名串。
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	_, err := Download(ctx1, Options{
+		URL:            srv.URL + "/objects/bundle.dmg?sig=sig_token_round_1_secret",
+		SourceID:       canonicalID,
+		OutputPath:     dest,
+		MaxConnections: 4,
+		MinSplitBytes:  512 << 10,
+		RateLimitBps:   4 << 20,
+		OnEvent: func(ev Event) {
+			if ev.Event == "progress" && ev.DownloadedBytes >= 512<<10 {
+				cancel1()
+			}
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("期望第一轮主动取消返回 context.Canceled，实际=%v", err)
+	}
+
+	rawMeta, err := os.ReadFile(MetaPath(dest))
+	if err != nil {
+		t.Fatalf("期望保留 .part.meta: %v", err)
+	}
+	if strings.Contains(string(rawMeta), "sig_token_round_1_secret") {
+		t.Fatalf(".part.meta 不得泄露临时查询签名: %s", string(rawMeta))
+	}
+	if !strings.Contains(string(rawMeta), canonicalID) {
+		t.Fatalf(".part.meta 应记录稳定 source_id: %s", string(rawMeta))
+	}
+
+	// 第 2 轮：旧签名失效，使用全新签名 sig_token_round_2_secret 与相同 SourceID 无损续传完成。
+	currentToken.Store("sig_token_round_2_secret")
+	res2, err := Download(context.Background(), Options{
+		URL:            srv.URL + "/objects/bundle.dmg?sig=sig_token_round_2_secret",
+		SourceID:       canonicalID,
+		OutputPath:     dest,
+		MaxConnections: 4,
+		MinSplitBytes:  512 << 10,
+		ExpectedSHA256: wantSHAV1,
+	})
+	if err != nil {
+		t.Fatalf("第二轮更换预签名 URL 后续传失败: %v", err)
+	}
+	if res2.ResumedBytes <= 0 {
+		t.Fatalf("期望命中 SourceID 断点续传（ResumedBytes > 0），实际=%d", res2.ResumedBytes)
+	}
+	if res2.SHA256 != wantSHAV1 {
+		t.Fatalf("续传成品 SHA-256 不匹配: got=%s want=%s", res2.SHA256, wantSHAV1)
+	}
+
+	// 第 3 轮：验证同 SourceID 下若服务端更换文件版本（新 ETag + 新大小），以及 RefreshURL 仍返回 403 时不发生重入死锁。
+	destChanged := filepath.Join(t.TempDir(), "changed.dmg")
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	_, _ = Download(ctx3, Options{
+		URL:            srv.URL + "/objects/bundle.dmg?sig=sig_token_round_2_secret",
+		SourceID:       canonicalID,
+		OutputPath:     destChanged,
+		MaxConnections: 2,
+		MinSplitBytes:  512 << 10,
+		RateLimitBps:   4 << 20,
+		OnEvent: func(ev Event) {
+			if ev.Event == "progress" && ev.DownloadedBytes >= 512<<10 {
+				cancel3()
+			}
+		},
+	})
+	useV2.Store(true)
+	currentToken.Store("sig_token_v2_fresh")
+	resChanged, err := Download(context.Background(), Options{
+		URL:            srv.URL + "/objects/bundle.dmg?sig=sig_token_v2_fresh",
+		SourceID:       canonicalID,
+		OutputPath:     destChanged,
+		MaxConnections: 4,
+		MinSplitBytes:  512 << 10,
+		ExpectedSHA256: wantSHAV2,
+	})
+	if err != nil {
+		t.Fatalf("服务端版本更新后应当自动清空旧半包并下完新版本: %v", err)
+	}
+	if resChanged.ResumedBytes != 0 || resChanged.SHA256 != wantSHAV2 {
+		t.Fatalf("版本变更后不应混拼旧数据: resumed=%d sha=%s", resChanged.ResumedBytes, resChanged.SHA256)
+	}
+
+	// 验证 RefreshURL 返回仍然过期的 403 链接时安全报错，不触发 refreshMu 重入死锁。
+	destExpired := filepath.Join(t.TempDir(), "expired.dmg")
+	_, err = Download(context.Background(), Options{
+		URL:            srv.URL + "/objects/bundle.dmg?sig=already_expired",
+		SourceID:       canonicalID,
+		OutputPath:     destExpired,
+		MaxConnections: 2,
+		RefreshURL: func(ctx context.Context, expiredURL string) (string, error) {
+			return srv.URL + "/objects/bundle.dmg?sig=still_expired_403", nil
+		},
+	})
+	if !errors.Is(err, ErrURLRefreshUnavailable) {
+		t.Fatalf("期望返回 ErrURLRefreshUnavailable 且无死锁，实际=%v", err)
+	}
+}
+
 var _ = net.ErrClosed

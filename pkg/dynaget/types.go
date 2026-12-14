@@ -32,6 +32,8 @@ const (
 	DefaultFallbackLowSpeedWindow       = 15 * time.Second
 	// DefaultFallbackProbeInterval 为等待判断备用源或 CF 抽样触发的观察窗口。
 	DefaultAutoPreferObserveDelay = 3 * time.Second
+	// DefaultURLRefreshStdinTimeout 为 CLI 管道等待父进程提供新下载链接的默认超时时间。
+	DefaultURLRefreshStdinTimeout = 30 * time.Second
 )
 
 var (
@@ -79,7 +81,8 @@ func (s Segment) Remaining() int64 {
 
 // MetaFile 为 .part.meta 持久化结构，用于断网、主动取消或崩溃后零浪费恢复。
 type MetaFile struct {
-	URL           string    `json:"url"`
+	URL           string    `json:"url,omitempty"`
+	SourceID      string    `json:"source_id,omitempty"`
 	ETag          string    `json:"etag"`
 	TotalSize     int64     `json:"total_size"`
 	AcceptsRanges bool      `json:"accepts_ranges"`
@@ -98,6 +101,7 @@ type NodeCacheEntry struct {
 // Options 定义一次下载任务的配置项。
 type Options struct {
 	URL            string
+	SourceID       string
 	MirrorURLs     []string
 	OutputPath     string
 	MaxConnections int
@@ -157,6 +161,7 @@ func ResolveOutputPath(rawURL, outPath string) string {
 // Normalize 填充默认配置并校验核心字段合法性。
 func (o *Options) Normalize() error {
 	o.URL = strings.TrimSpace(o.URL)
+	o.SourceID = strings.TrimSpace(o.SourceID)
 	if o.URL == "" {
 		return errors.New("下载地址不能为空")
 	}
@@ -232,6 +237,7 @@ type Event struct {
 	Timestamp         string            `json:"ts"`
 	Event             string            `json:"event"`
 	URL               string            `json:"url,omitempty"`
+	SourceID          string            `json:"source_id,omitempty"`
 	Status            int               `json:"status,omitempty"`
 	Path              string            `json:"path,omitempty"`
 	ETag              string            `json:"etag,omitempty"`

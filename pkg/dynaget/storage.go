@@ -104,6 +104,9 @@ func LoadValidMeta(dest string) (*MetaFile, bool) {
 	if meta.TotalSize <= 0 || !meta.AcceptsRanges || !IsStrongETag(meta.ETag) || len(meta.Segments) == 0 {
 		return nil, false
 	}
+	if strings.TrimSpace(meta.SourceID) == "" && strings.TrimSpace(meta.URL) == "" {
+		return nil, false
+	}
 	partInfo, err := os.Stat(PartPath(dest))
 	if err != nil || !partInfo.Mode().IsRegular() {
 		return nil, false

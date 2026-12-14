@@ -35,6 +35,7 @@ jobs:
             "linux/amd64"
             "linux/arm64"
             "windows/amd64"
+            "windows/arm64"
           )
           for target in "${targets[@]}"; do
             IFS=/ read -r goos goarch <<< "$target"

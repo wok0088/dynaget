@@ -25,6 +25,7 @@ build-all:
 	GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o dist/$(APP)-linux-amd64 $(PKG)
 	GOOS=linux GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -o dist/$(APP)-linux-arm64 $(PKG)
 	GOOS=windows GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o dist/$(APP)-windows-amd64.exe $(PKG)
+	GOOS=windows GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -o dist/$(APP)-windows-arm64.exe $(PKG)
 	@cd dist && shasum -a 256 $(APP)-* > checksums.txt
 
 # 用法: make tag V=0.1.1（更新 VERSION、提交并创建带注释标签 v0.1.1）

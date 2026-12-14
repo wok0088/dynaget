@@ -54,6 +54,7 @@ dynaget --json -n 8 -o app.dmg https://example.com/app.dmg
 | 参数 | 说明 | 默认值 |
 | --- | --- | --- |
 | `-o`, `--output` | 输出文件路径 | 自动从响应头或 URL 推断 |
+| `--source-id` | 稳定资源标识（跨限时预签名 URL 变更保留断点续传，且不将临时签名写入 `.part.meta`） | 无（默认使用原始 URL） |
 | `-n` | 最大并发连接数（范围 `1`–`32`） | `8` |
 | `--min-split` | 动态对半切分最小剩余阈值（支持 `K`/`M`/`G`） | `2M` |
 | `--limit` | 带宽限速（如 `5M`、`500K`，`0` 不限速） | `0` |
@@ -68,6 +69,7 @@ dynaget --json -n 8 -o app.dmg https://example.com/app.dmg
 | `--no-force-http1` | 不强制直连 HTTP/1.1，允许 HTTP/2 多路复用 | `false` |
 | `--force` | 忽略已有 `.part` / `.part.meta` 并从零重新下载 | `false` |
 | `--json` | 按行输出 NDJSON `dynaget.Event` 事件流 | `false` |
+| `--refresh-url-stdin` | 配合 `--json` 在遇到 `401`/`403` 时输出 `need_url_refresh` 事件并从 `stdin` 单飞读取新链接 | `false` |
 | `--plain` | 关闭彩色多行终端仪表盘，改用简洁单行输出 | `false` |
 | `--no-color` | 禁用 ANSI 终端颜色（亦自动兼容 `NO_COLOR`） | `false` |
 | `-v`, `--version` | 显示版本 | - |

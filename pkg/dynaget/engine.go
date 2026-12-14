@@ -164,7 +164,7 @@ func (t *Task) Run(ctx context.Context) (*Result, error) {
 	// 若之前已有断点，优先走首段断点校验并复用响应流；否则全新探测
 	var firstProbe *probeResult
 	var err error
-	if loaded, ok := LoadValidMeta(t.opts.OutputPath); ok && t.samePrimaryOrMirror(loaded.URL) {
+	if loaded, ok := LoadValidMeta(t.opts.OutputPath); ok && t.matchesResumeIdentity(loaded) {
 		firstProbe, err = t.resumeOrReset(ctx, loaded)
 	} else {
 		_ = CleanPartAndMeta(t.opts.OutputPath)
@@ -1385,6 +1385,9 @@ func (t *Task) emit(ev Event) {
 	if t.opts.OnEvent == nil {
 		return
 	}
+	if ev.SourceID == "" && t.opts.SourceID != "" {
+		ev.SourceID = t.opts.SourceID
+	}
 	ev.Timestamp = time.Now().UTC().Format(time.RFC3339)
 	t.opts.OnEvent(ev)
 }
@@ -1400,11 +1403,15 @@ func (t *Task) saveMetaSnapshot() {
 		segs = append(segs, s.Segment)
 	}
 	meta := &MetaFile{
-		URL:           t.sources[0],
 		ETag:          t.etag,
 		TotalSize:     t.totalSize,
 		AcceptsRanges: true,
 		Segments:      segs,
+	}
+	if t.opts.SourceID != "" {
+		meta.SourceID = t.opts.SourceID
+	} else {
+		meta.URL = t.sources[0]
 	}
 	t.bytesSinceFl = 0
 	t.lastMetaFlush = time.Now()
@@ -1425,13 +1432,56 @@ func (t *Task) currentURLGen() uint64 {
 	return t.urlGen
 }
 
+func (t *Task) matchesResumeIdentity(loaded *MetaFile) bool {
+	if loaded == nil {
+		return false
+	}
+	if t.opts.SourceID != "" {
+		return loaded.SourceID != "" && loaded.SourceID == t.opts.SourceID
+	}
+	return loaded.SourceID == "" && t.samePrimaryOrMirror(loaded.URL)
+}
+
 func (t *Task) samePrimaryOrMirror(savedURL string) bool {
+	if savedURL == "" {
+		return false
+	}
 	for _, u := range t.sources {
 		if u == savedURL {
 			return true
 		}
 	}
 	return false
+}
+
+func (t *Task) verifyRefreshedURL(ctx context.Context, newURL string) error {
+	if t.totalSize <= 0 || !IsStrongETag(t.etag) {
+		return nil
+	}
+	resp, err := t.openRangeStream(ctx, newURL, 0, 0)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrURLRefreshUnavailable, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("%w：刷新后的新链接仍返回 HTTP %d", ErrURLRefreshUnavailable, resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%w：刷新后的新链接返回 HTTP %d", ErrDownloadFailed, resp.StatusCode)
+	}
+	respETag := strings.TrimSpace(resp.Header.Get("ETag"))
+	if IsStrongETag(respETag) && respETag != t.etag {
+		return fmt.Errorf("%w：刷新后的新链接指向不同文件版本", ErrDownloadFailed)
+	}
+	if resp.StatusCode == http.StatusPartialContent {
+		if _, _, total, ok := parseContentRange(resp.Header.Get("Content-Range")); ok && total != t.totalSize {
+			return fmt.Errorf("%w：刷新后的新链接指向不同文件版本", ErrDownloadFailed)
+		}
+	} else if resp.ContentLength > 0 && resp.ContentLength != t.totalSize {
+		return fmt.Errorf("%w：刷新后的新链接指向不同文件版本", ErrDownloadFailed)
+	}
+	return nil
 }
 
 func (t *Task) refreshSourceURL(ctx context.Context, failedGen uint64, expiredURL string) error {
@@ -1453,14 +1503,9 @@ func (t *Task) refreshSourceURL(ctx context.Context, failedGen uint64, expiredUR
 		return fmt.Errorf("%w: %v", ErrURLRefreshUnavailable, err)
 	}
 
-	// 验证新 URL 确实指向同一资源
-	if t.totalSize > 0 && IsStrongETag(t.etag) {
-		probe, perr := t.doHeadOrTinyProbe(ctx, newURL)
-		if perr == nil {
-			if (probe.TotalSize > 0 && probe.TotalSize != t.totalSize) || (IsStrongETag(probe.ETag) && probe.ETag != t.etag) {
-				return fmt.Errorf("%w：刷新后的新链接指向不同文件版本", ErrDownloadFailed)
-			}
-		}
+	// 直接发 1 字节探测校验新链接可用且指向同一资源（不递归调用 doProbeRequest 避免 refreshMu 重入死锁）。
+	if verr := t.verifyRefreshedURL(ctx, newURL); verr != nil {
+		return verr
 	}
 
 	t.mu.Lock()

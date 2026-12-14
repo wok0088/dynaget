@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,7 +25,7 @@ import (
 
 // 版本信息可在构建阶段通过 -ldflags "-X main.version=... -X main.commit=... -X main.date=..." 注入。
 var (
-	version = "0.1.0"
+	version = "0.1.1"
 	commit  = ""
 	date    = ""
 )
@@ -97,14 +98,114 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	code := runCLI(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	code := runCLIWithInput(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	os.Exit(code)
 }
 
 // runCLI 解析命令行参数、执行下载任务并输出人类可读进度或 NDJSON 事件流。
 func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return runCLIWithInput(ctx, args, strings.NewReader(""), stdout, stderr)
+}
+
+type stdinLineResult struct {
+	line string
+	err  error
+}
+
+type stdinRefreshBroker struct {
+	reqCh  chan chan stdinLineResult
+	doneCh chan struct{}
+	once   sync.Once
+}
+
+func newStdinRefreshBroker(stdin io.Reader) *stdinRefreshBroker {
+	if stdin == nil {
+		stdin = strings.NewReader("")
+	}
+	b := &stdinRefreshBroker{
+		reqCh:  make(chan chan stdinLineResult),
+		doneCh: make(chan struct{}),
+	}
+	go func() {
+		reader := bufio.NewReader(stdin)
+		for {
+			select {
+			case <-b.doneCh:
+				return
+			case replyCh := <-b.reqCh:
+				line, err := reader.ReadString('\n')
+				replyCh <- stdinLineResult{line: line, err: err}
+			}
+		}
+	}()
+	return b
+}
+
+func (b *stdinRefreshBroker) Close() {
+	b.once.Do(func() {
+		close(b.doneCh)
+	})
+}
+
+func (b *stdinRefreshBroker) ReadFreshURL(ctx context.Context, timeout time.Duration) (string, error) {
+	if timeout <= 0 {
+		timeout = dynaget.DefaultURLRefreshStdinTimeout
+	}
+	replyCh := make(chan stdinLineResult, 1)
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-b.doneCh:
+		return "", io.EOF
+	case b.reqCh <- replyCh:
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	var res stdinLineResult
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-timer.C:
+		return "", errors.New("等待标准输入提供新下载链接超时")
+	case res = <-replyCh:
+	}
+
+	raw := strings.TrimSpace(res.line)
+	if raw == "" {
+		if res.err != nil {
+			return "", fmt.Errorf("标准输入已关闭，无法刷新链接: %w", res.err)
+		}
+		return "", errors.New("标准输入返回了空的下载链接")
+	}
+
+	candidate := raw
+	if strings.HasPrefix(raw, "{") {
+		var payload struct {
+			URL   string `json:"url"`
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+			return "", fmt.Errorf("解析标准输入刷新 JSON 失败: %w", err)
+		}
+		if strings.TrimSpace(payload.Error) != "" {
+			return "", errors.New(strings.TrimSpace(payload.Error))
+		}
+		candidate = strings.TrimSpace(payload.URL)
+	}
+	parsed, err := url.Parse(candidate)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return "", errors.New("标准输入提供的新下载链接格式无效")
+	}
+	return candidate, nil
+}
+
+// runCLIWithInput 支持显式注入标准输入流，用于 --refresh-url-stdin 子进程管道换链与单测验证。
+func runCLIWithInput(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var (
 		outputPath   string
+		sourceID     string
 		maxConns     = dynaget.DefaultMaxConnections
 		minSplitStr  = "2M"
 		limitStr     = "0"
@@ -116,6 +217,7 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		autoPrefer   bool
 		noForceHTTP1 bool
 		jsonOutput   bool
+		refreshStdin bool
 		plainOutput  bool
 		noColor      bool
 		showVersion  bool
@@ -133,6 +235,7 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	fs.StringVar(&outputPath, "o", "", "输出文件路径")
 	fs.StringVar(&outputPath, "output", "", "输出文件路径")
+	fs.StringVar(&sourceID, "source-id", "", "稳定资源标识（跨限时签名变更保留断点续传）")
 	fs.IntVar(&maxConns, "n", dynaget.DefaultMaxConnections, "最大并发连接数 (1-32)")
 	fs.StringVar(&minSplitStr, "min-split", "2M", "最小动态切分阈值")
 	fs.StringVar(&limitStr, "limit", "0", "带宽限速（如 5M、500K、0 不限速）")
@@ -145,6 +248,7 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&autoPrefer, "auto-prefer", false, "自动识别并探测 Cloudflare 优选 IP")
 	fs.BoolVar(&noForceHTTP1, "no-force-http1", false, "允许协商 HTTP/2 而非强制 HTTP/1.1 多连接")
 	fs.BoolVar(&jsonOutput, "json", false, "以 NDJSON 格式逐行输出结构化事件")
+	fs.BoolVar(&refreshStdin, "refresh-url-stdin", false, "在 --json 模式下遇到 401/403 时从标准输入读取新下载链接")
 	fs.BoolVar(&plainOutput, "plain", false, "关闭彩色多行仪表盘，仅输出单行进度日志")
 	fs.BoolVar(&noColor, "no-color", false, "禁用 ANSI 终端颜色")
 	fs.BoolVar(&showVersion, "v", false, "显示版本信息")
@@ -196,6 +300,11 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 
+	if refreshStdin && !jsonOutput {
+		fmt.Fprintln(stderr, "错误: --refresh-url-stdin 必须与 --json 同时使用")
+		return exitErr
+	}
+
 	if len(positional) == 0 {
 		fmt.Fprintln(stderr, "错误: 请提供下载 URL")
 		printUsage(stderr)
@@ -226,8 +335,25 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	})
 	defer printer.Close()
 
+	var refreshFunc dynaget.RefreshURLFunc
+	if refreshStdin {
+		broker := newStdinRefreshBroker(stdin)
+		defer broker.Close()
+		trimmedSourceID := strings.TrimSpace(sourceID)
+		refreshFunc = func(reqCtx context.Context, expiredURL string) (string, error) {
+			printer.Handle(dynaget.Event{
+				Timestamp: time.Now().UTC().Format(time.RFC3339),
+				Event:     "need_url_refresh",
+				URL:       expiredURL,
+				SourceID:  trimmedSourceID,
+			})
+			return broker.ReadFreshURL(reqCtx, dynaget.DefaultURLRefreshStdinTimeout)
+		}
+	}
+
 	opts := dynaget.Options{
 		URL:            targetURL,
+		SourceID:       sourceID,
 		MirrorURLs:     mirrorURLs,
 		OutputPath:     outputPath,
 		MaxConnections: maxConns,
@@ -242,6 +368,7 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		ForceHTTP1:     &forceHTTP1,
 		AutoPreferCF:   autoPrefer,
 		PreferCacheDir: cacheDir,
+		RefreshURL:     refreshFunc,
 		OnEvent:        printer.Handle,
 	}
 
@@ -274,6 +401,7 @@ func printUsage(w io.Writer) {
 
 选项:
   -o, --output <路径>        指定输出文件路径（默认自动识别文件名或当前目录）
+  --source-id <标识>         指定稳定资源标识（跨限时签名 URL 变更保留断点续传）
   -n <并发数>                最大并发连接数，范围 1-32（默认 8）
   --min-split <大小>         最小动态切分阈值，支持 K/M/G 后缀（默认 2M）
   --limit <速率>             限速，支持 K/M/G（例如 5M 或 500K，0 表示不限速）
@@ -288,6 +416,7 @@ func printUsage(w io.Writer) {
   --no-force-http1           不强制 HTTP/1.1，允许复用 HTTP/2 连接
   --force                    清理旧断点文件并重新下载
   --json                     启用 NDJSON 事件流输出（每行一个 JSON 对象）
+  --refresh-url-stdin        配合 --json 在遇到 401/403 时输出 need_url_refresh 并从标准输入读入新 URL
   --plain                    关闭彩色多行仪表盘，改用简洁单行输出
   --no-color                 禁用终端颜色
   -v, --version              显示版本
